@@ -120,6 +120,10 @@ def parse_plan_markdown(plan_text: str) -> dict[str, Any]:
                     if val:
                         environment_requirements.append(val)
 
+    out_of_scope = collect_bullets(
+        ("out of scope", "non-goal", "non goal", "不在范围", "排除范围", "不包含")
+    )
+
     return {
         "acceptance_criteria": acceptance_criteria,
         "target_files": list(dict.fromkeys(target_files)),
@@ -127,6 +131,7 @@ def parse_plan_markdown(plan_text: str) -> dict[str, Any]:
         "builder_checks": list(dict.fromkeys(builder_checks)),
         "prepare_commands": list(dict.fromkeys(prepare_commands)),
         "environment_requirements": list(dict.fromkeys(environment_requirements)),
+        "out_of_scope": list(dict.fromkeys(out_of_scope)),
     }
 
 
@@ -139,16 +144,34 @@ def save_immutable_contract(
     explicit_prepare_commands: list[str] | None = None,
     explicit_target_files: list[str] | None = None,
     allow_replan: bool = False,
+    replan_reason: str | None = None,
+    retained_checkpoint_id: str | None = None,
 ) -> dict[str, Any]:
-    """Persist PLAN.md and its cryptographic contract.json digest."""
+    """Persist versioned PLAN.md and its cryptographic contract.json digest."""
     plan_path = task_dir / "PLAN.md"
     contract_path = task_dir / "contract.json"
-    if contract_path.is_file() and not allow_replan:
+    existing: dict[str, Any] = {}
+    if contract_path.is_file():
         existing = read_json(contract_path) or {}
-        if existing.get("locked", True):
+        if not allow_replan and existing.get("locked", True):
             raise ContractViolationError(
                 "PLAN.md contract is immutable once saved. Pass allow_replan only via explicit Architect replan."
             )
+
+    if existing:
+        prev_version = int(existing.get("plan_version") or existing.get("version") or 1)
+        # Ensure previous version is archived before advancing
+        prev_plan_archive = task_dir / f"PLAN.v{prev_version}.md"
+        prev_contract_archive = task_dir / f"contract.v{prev_version}.json"
+        if plan_path.is_file() and not prev_plan_archive.is_file():
+            atomic_write_text(prev_plan_archive, plan_path.read_text(encoding="utf-8"))
+        if not prev_contract_archive.is_file():
+            atomic_write_json(prev_contract_archive, existing)
+        plan_version = prev_version + 1
+        supersedes_version: int | None = prev_version
+    else:
+        plan_version = 1
+        supersedes_version = None
 
     normalized = plan_text.rstrip() + "\n"
     parsed = parse_plan_markdown(normalized)
@@ -175,7 +198,11 @@ def save_immutable_contract(
 
     digest = sha256_text(normalized)
     contract = {
-        "version": 1,
+        "version": plan_version,
+        "plan_version": plan_version,
+        "supersedes_version": supersedes_version,
+        "replan_reason": replan_reason.strip() if isinstance(replan_reason, str) and replan_reason.strip() else None,
+        "retained_checkpoint_id": retained_checkpoint_id,
         "locked": True,
         "plan_sha256": digest,
         "acceptance_criteria": parsed["acceptance_criteria"],
@@ -184,12 +211,46 @@ def save_immutable_contract(
         "builder_checks": builder_checks,
         "prepare_commands": prepare_cmds,
         "environment_requirements": parsed["environment_requirements"],
+        "out_of_scope": parsed["out_of_scope"],
         "created_at": utc_now(),
     }
 
+    # Persist both versioned archive and canonical current contract
+    atomic_write_text(task_dir / f"PLAN.v{plan_version}.md", normalized)
+    atomic_write_json(task_dir / f"contract.v{plan_version}.json", contract)
     atomic_write_text(plan_path, normalized)
     atomic_write_json(contract_path, contract)
     return contract
+
+
+def load_contract(task_dir: Path, version: int | None = None) -> dict[str, Any] | None:
+    """Load the latest contract.json or a specific historical contract.vN.json."""
+    if version is not None:
+        return read_json(task_dir / f"contract.v{int(version)}.json")
+    return read_json(task_dir / "contract.json")
+
+
+def list_plan_versions(task_dir: Path) -> list[dict[str, Any]]:
+    """Return summary metadata of all archived PLAN/contract versions in ascending order."""
+    versions: list[dict[str, Any]] = []
+    if not task_dir.is_dir():
+        return versions
+    for path in sorted(task_dir.glob("contract.v*.json")):
+        doc = read_json(path)
+        if isinstance(doc, dict):
+            ver = int(doc.get("plan_version") or doc.get("version") or 1)
+            versions.append(
+                {
+                    "plan_version": ver,
+                    "plan_sha256": doc.get("plan_sha256"),
+                    "supersedes_version": doc.get("supersedes_version"),
+                    "replan_reason": doc.get("replan_reason"),
+                    "retained_checkpoint_id": doc.get("retained_checkpoint_id"),
+                    "created_at": doc.get("created_at"),
+                }
+            )
+    versions.sort(key=lambda x: int(x["plan_version"]))
+    return versions
 
 
 def verify_contract_integrity(task_dir: Path) -> dict[str, Any]:
