@@ -17,9 +17,11 @@
   "properties": {
     "status": {
       "type": "string",
+      "description": "Use build_checkpoint during Build when a reversible unit is finished and implementation remains.",
       "enum": [
         "completed",
         "ready_for_verify",
+        "build_checkpoint",
         "partial",
         "blocked",
         "failed",

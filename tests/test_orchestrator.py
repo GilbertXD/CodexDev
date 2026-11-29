@@ -2256,6 +2256,58 @@ Add standalone documents with migration, API, and integration tests.
         self.assertEqual(cps_after[0]["status"], "active")
         self.assertEqual(cps_after[1]["status"], "rolled_back")
 
+    def test_build_commits_layers_and_rolls_back_only_api(self) -> None:
+        repo = _create_python_repo(self.tmp_path)
+        os.environ["MOCK_CODEX_SCENARIO"] = "layered_build"
+        record = self.tmp_path / "calls.json"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(record)
+        tid = self.orch.init_task(name="Layered multiply", repo_path=repo)["task"]["task_id"]
+        self.orch.save_plan(tid, PLAN_PY.replace("- `calc.py`", "- `data.py`\n- `service.py`\n- `calc.py`"))
+
+        result = self.orch.run_round(tid)
+        self.assertEqual(result["next_action"], "review_required")
+        self.assertEqual(result["state"]["repair_round"], 0)
+        self.assertEqual(result["state"]["token_usage"]["total_tokens"], 3 * 1550)
+        calls = json.loads(record.read_text(encoding="utf-8"))
+        self.assertIn("build_checkpoint", calls[0]["prompt"])
+        self.assertEqual([c["subcommand"] for c in calls], ["exec", "resume", "resume"])
+        cps = self.orch.list_checkpoints(tid)["checkpoints"]
+        self.assertEqual([cp["stage"] for cp in cps], ["build_unit", "build_unit", "post_build"])
+        self.assertEqual([cp["verification_status"] for cp in cps], ["unverified", "unverified", "passed"])
+        wt = Path(self.orch.store.load_task_meta(tid)["worktree_path"])
+        parent = _git(repo, "rev-parse", "HEAD")
+        for cp, file in zip(cps, ["data.py", "service.py", "calc.py"]):
+            self.assertEqual(cp["parent_sha"], parent)
+            self.assertEqual(_git(wt, "diff", "--name-only", parent, cp["commit_sha"]), file)
+            parent = cp["commit_sha"]
+        rb = self.orch.rollback_task(tid, target_ref=cps[1]["checkpoint_id"])
+        self.assertTrue(rb["clean"])
+        self.assertEqual(rb["rolled_back_checkpoints"], [cps[2]["checkpoint_id"]])
+        self.assertTrue((wt / "data.py").exists())
+        self.assertTrue((wt / "service.py").exists())
+        self.assertEqual((wt / "calc.py").read_bytes(), (repo / "calc.py").read_bytes())
+        self.assertEqual(rb["state"]["status"], STATE_REVISING)
+        self.assertEqual(rb["state"]["phases"]["verify"], "pending")
+        self.assertIsNone(self.orch.get_status(tid)["verification"])
+        rebuilt = self.orch.run_round(tid)
+        self.assertEqual(rebuilt["next_action"], "review_required")
+        self.assertEqual(rebuilt["execution"]["checkpoint"]["parent_sha"], cps[1]["commit_sha"])
+        self.assertEqual(rebuilt["execution"]["checkpoint"]["files_changed"], ["calc.py"])
+
+    def test_build_keeps_completed_unit_on_failed_or_empty_continuation(self) -> None:
+        for scenario in ("layered_build_crash", "layered_build_empty", "layered_build_missing_result"):
+            with self.subTest(scenario=scenario):
+                repo = _create_python_repo(self.tmp_path / scenario)
+                os.environ["MOCK_CODEX_SCENARIO"] = scenario
+                tid = self.orch.init_task(name="Interrupted build", repo_path=repo)["task"]["task_id"]
+                self.orch.save_plan(tid, PLAN_PY)
+                result = self.orch.run_round(tid)
+                self.assertFalse(result["ok"])
+                self.assertIsNone(result["verification"])
+                cps = self.orch.list_checkpoints(tid)["checkpoints"]
+                self.assertEqual([cp["files_changed"] for cp in cps], [["data.py"]])
+                self.assertEqual(cps[0]["verification_status"], "unverified")
+
     def test_39_verify_repair_2_round_resume_then_escalate_new_session(self) -> None:
         repo = _create_python_repo(self.tmp_path / "vr_3round_repo")
         rec = self.tmp_path / "vr_3round_record.json"

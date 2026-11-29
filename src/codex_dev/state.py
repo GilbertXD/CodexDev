@@ -261,7 +261,9 @@ class TaskStore:
             phases["verify"] = "completed"
             phases["review"] = "running"
         elif target_status == STATE_REVISING:
-            if current == STATE_EXECUTING:
+            if event_type == "build_rollback":
+                phases.update(execute="pending", verify="pending", review="pending")
+            elif current == STATE_EXECUTING:
                 phases["execute"] = "failed"
             elif current == STATE_VERIFYING:
                 phases["verify"] = "failed"

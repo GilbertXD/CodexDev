@@ -211,7 +211,31 @@ def main() -> int:
     res_plan_challenge = None
     custom_commands_run = None
 
-    if scenario == "active_then_success":
+    build_unit_pending = False
+    if scenario.startswith("layered_build"):
+        if not (wt / "data.py").exists():
+            (wt / "data.py").write_text("def operands(a, b): return (a, b)\n", encoding="utf-8")
+            summary = "Data layer: represent operands"
+            build_unit_pending = True
+        elif scenario == "layered_build_empty":
+            summary = "Service layer without edits"
+            build_unit_pending = True
+        elif scenario == "layered_build_missing_result":
+            return 0
+        elif scenario == "layered_build_crash":
+            return 1
+        elif not (wt / "service.py").exists():
+            (wt / "service.py").write_text(
+                "from data import operands\n\ndef product(a, b):\n    x, y = operands(a, b)\n    return x * y\n",
+                encoding="utf-8",
+            )
+            summary = "Service layer: compute product"
+            build_unit_pending = True
+        else:
+            with (wt / "calc.py").open("a", encoding="utf-8") as f:
+                f.write("\nfrom service import product as multiply\n")
+            summary = "API layer: expose multiply"
+    elif scenario == "active_then_success":
         # Emits heartbeat events every 0.35s for ~1.4s (exceeds a 1s idle timeout ONLY if idle is broken!)
         for i in range(4):
             emit(
@@ -595,7 +619,11 @@ def main() -> int:
         emit({"type": "turn.completed"})
 
     is_partial_noop = scenario == "partial_empty" or (scenario == "partial_then_success" and not is_repair)
-    if res_plan_challenge is not None:
+    if build_unit_pending:
+        res_status = "build_checkpoint"
+        res_files = ["data.py"] if summary.startswith("Data") else ["service.py"]
+        res_criteria = []
+    elif res_plan_challenge is not None:
         res_status = "plan_challenge"
         res_files = ["draft_before_replan.txt"] if (wt / "draft_before_replan.txt").is_file() else []
         res_criteria = [

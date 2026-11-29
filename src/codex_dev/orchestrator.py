@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import signal
 import time
@@ -21,6 +22,7 @@ from .checkpoints import (
     update_checkpoint_verification,
 )
 from .codex_runner import (
+    BUILD_CHECKPOINT_INSTRUCTIONS,
     CodexRunOutcome,
     build_build_prompt,
     build_codex_prompt,
@@ -272,6 +274,7 @@ def _check_post_execution_invariants(
     *,
     allow_empty_diff: bool = False,
     effective_files_changed: int | None = None,
+    has_build_unit: bool = False,
 ) -> tuple[str | None, str | None]:
     """Enforce deterministic post-execution invariants before entering host verification.
 
@@ -285,6 +288,12 @@ def _check_post_execution_invariants(
     )
     status = str((structured_result or {}).get("status") or "").strip().lower()
     summary = str((structured_result or {}).get("summary") or "").strip()
+
+    if status == "build_checkpoint":
+        return ("builder_partial", "Build checkpoint needs a completed build unit, a summary, and new worktree edits.")
+
+    if has_build_unit and status not in {"completed", "ready_for_verify", "partial"}:
+        return ("builder_partial", "Build units were saved but the Builder did not report plan completion.")
 
     if status == "partial":
         detail = f" ({summary[:240]})" if summary else ""
@@ -1076,6 +1085,7 @@ class Orchestrator:
         tdir = self.store.task_dir(tid)
 
         with self.store.acquire_write_lock(tid):
+            (tdir / ".cancel").unlink(missing_ok=True)
             meta = self.store.load_task_meta(tid)
             state = self.store.load_state(tid)
             cfg = load_config(repo_path=Path(meta["repo_path"]), home_dir=self.home_dir)
@@ -1251,6 +1261,8 @@ class Orchestrator:
                 raise
 
             selection = exec_plan.selection
+            if exec_plan.execution_mode != EXECUTION_MODE_RETRY:
+                state["build_in_progress"] = exec_plan.execution_mode == EXECUTION_MODE_BUILD
             state["execution_mode"] = exec_plan.execution_mode
             state["session_strategy"] = exec_plan.session_strategy
             state["model_policy"]["current_model"] = selection.model
@@ -1307,6 +1319,7 @@ class Orchestrator:
                 reasoning_effort=selection.reasoning_effort,
             )
             codex_bin = str(cfg.get("codex_binary") or "codex")
+            active_grace_sec = int(cfg.get("codex_active_grace_sec", 300))
 
             def _live_usage_cb(usage: dict[str, Any]) -> None:
                 state["token_usage"] = _merge_token_totals(state.get("token_usage"), usage)
@@ -1449,27 +1462,26 @@ class Orchestrator:
                     builder_network_access=locked_network_access,
                     rebuttal_note=state.get("rebuttal_note"),
                 )
+                latest = get_latest_active_checkpoint(checkpoints_before)
+                if latest and latest["stage"] == "build_unit":
+                    prim += "\nContinue from the retained build units:\n" + _format_retained_work_summary(
+                        checkpoints_before, state.get("diff_stats"),
+                    )
                 return prim, None
 
             def _run_single_builder_attempt(
                 *,
                 attempt_mode: str,
                 attempt_resume_id: str | None,
-                env_retry_feedback: str | None = None,
-                is_env_retry: bool = False,
-                eff_retry_kind: str = "environment",
+                primary_prompt: str,
+                fb_prompt: str | None,
+                attempt_timeout: int,
+                remaining_extensions: int,
+                is_env_retry: bool,
             ) -> CodexRunOutcome:
                 attempt_num = int(state.get("execution_attempts", 0)) + 1
                 state["execution_attempts"] = attempt_num
                 self.store.save_state(tid, state)
-
-                is_res = bool(attempt_resume_id)
-                primary_prompt, fb_prompt = _compose_prompts(
-                    mode=attempt_mode,
-                    is_resume=is_res,
-                    env_retry_feedback=env_retry_feedback,
-                    eff_retry_kind=eff_retry_kind,
-                )
 
                 att_outcome = run_codex_exec(
                     store=self.store,
@@ -1480,14 +1492,14 @@ class Orchestrator:
                     sandbox_mode=sandbox_mode,
                     reasoning_effort=selection.reasoning_effort,
                     prompt=primary_prompt,
-                    timeout_sec=eff_timeout,
+                    timeout_sec=attempt_timeout,
                     repair_round=repair_round,
                     attempt=attempt_num,
                     idle_timeout_sec=eff_idle_timeout,
                     post_turn_grace_sec=float(cfg.get("codex_post_turn_grace_sec", 4)),
-                    active_grace_sec=int(cfg.get("codex_active_grace_sec", 300)),
+                    active_grace_sec=active_grace_sec,
                     active_grace_window_sec=int(cfg.get("codex_active_grace_window_sec", 60)),
-                    max_active_extensions=int(cfg.get("codex_max_active_extensions", 2)),
+                    max_active_extensions=remaining_extensions,
                     builder_env=builder_env_cfg,
                     builder_add_dirs=locked_extra_add_dirs or None,
                     builder_isolation=locked_isolation,
@@ -1563,7 +1575,7 @@ class Orchestrator:
                     + (f" (`{att_outcome.thread_id}`)" if att_outcome.thread_id else "")
                     + "\n"
                     f"- Exit code: `{att_outcome.exit_code}` | Duration: `{att_outcome.duration_sec}s` "
-                    f"(timeout={eff_timeout}s, idle_timeout={eff_idle_timeout}s)\n"
+                    f"(timeout={attempt_timeout}s, idle_timeout={eff_idle_timeout}s)\n"
                     f"- Sandbox: `{sandbox_mode}` (network_access=`{locked_network_access}`)\n"
                     f"- Timed out: `{att_outcome.timed_out}` ({att_outcome.timeout_reason or 'n/a'}) | Cancelled: `{att_outcome.cancelled}`\n"
                     f"- JSONL log: `{att_outcome.raw_jsonl_path}`\n"
@@ -1573,7 +1585,71 @@ class Orchestrator:
                 )
                 return att_outcome
 
-            outcome = _run_single_builder_attempt(
+            def _run_builder(
+                *,
+                attempt_mode: str,
+                attempt_resume_id: str | None,
+                env_retry_feedback: str | None = None,
+                is_env_retry: bool = False,
+                eff_retry_kind: str = "environment",
+            ) -> CodexRunOutcome:
+                prompt, fallback = _compose_prompts(
+                    mode=attempt_mode, is_resume=bool(attempt_resume_id),
+                    env_retry_feedback=env_retry_feedback, eff_retry_kind=eff_retry_kind,
+                )
+                if state.get("build_in_progress") and attempt_mode == EXECUTION_MODE_RETRY:
+                    prompt += "\n" + BUILD_CHECKPOINT_INSTRUCTIONS
+                    if fallback:
+                        fallback += "\n" + BUILD_CHECKPOINT_INSTRUCTIONS
+
+                deadline = time.monotonic() + eff_timeout
+                attempt_timeout = eff_timeout
+                remaining_extensions = int(cfg.get("codex_max_active_extensions", 2))
+                while True:
+                    outcome = _run_single_builder_attempt(
+                        attempt_mode=attempt_mode, attempt_resume_id=attempt_resume_id,
+                        primary_prompt=prompt, fb_prompt=fallback,
+                        attempt_timeout=attempt_timeout, remaining_extensions=remaining_extensions,
+                        is_env_retry=is_env_retry,
+                    )
+                    result = outcome.structured_result or {}
+                    if not outcome.ok or result.get("status") != "build_checkpoint":
+                        return outcome
+                    summary = str(result.get("summary") or "").strip()
+                    if not state.get("build_in_progress") or not summary or result.get("error_type") != "none":
+                        return outcome
+                    checkpoint = self._create_checkpoint_locked(
+                        tid, tdir, worktree_path, state, stage="build_unit",
+                        execution_mode=attempt_mode, summary=summary,
+                    )
+                    if checkpoint is None:
+                        return outcome
+
+                    deadline += outcome.active_extensions_used * active_grace_sec
+                    remaining_extensions -= outcome.active_extensions_used
+                    attempt_timeout = math.ceil(deadline - time.monotonic())
+                    if attempt_timeout <= 0:
+                        outcome.ok = False
+                        outcome.timed_out = True
+                        outcome.timeout_reason = "wall_clock"
+                        outcome.failure_category = "timeout"
+                        outcome.error_message = "Build time budget exhausted after saving " + checkpoint["checkpoint_id"]
+                        return outcome
+                    attempt_mode = EXECUTION_MODE_BUILD
+                    attempt_resume_id = outcome.thread_id
+                    is_env_retry = False
+                    full_prompt, _ = _compose_prompts(mode=attempt_mode, is_resume=False)
+                    continuation = (
+                        f"Checkpoint {checkpoint['checkpoint_id']} saved: {summary}. "
+                        "Inspect the retained worktree and continue with the next unfinished PLAN unit. "
+                        + BUILD_CHECKPOINT_INSTRUCTIONS
+                    )
+                    if attempt_resume_id:
+                        prompt, fallback = continuation, full_prompt + "\n" + continuation
+                    else:
+                        prompt, fallback = full_prompt + "\n" + continuation, None
+
+            outcome = _run_builder(
                 attempt_mode=exec_plan.execution_mode,
                 attempt_resume_id=exec_plan.resume_session_id,
                 is_env_retry=False,
@@ -1694,7 +1770,7 @@ class Orchestrator:
                         },
                     )
 
-                    outcome = _run_single_builder_attempt(
+                    outcome = _run_builder(
                         attempt_mode=EXECUTION_MODE_RETRY,
                         attempt_resume_id=None,
                         env_retry_feedback=env_fb,
@@ -1716,7 +1792,8 @@ class Orchestrator:
                         return {"ok": False, "task_id": tid, "outcome": outcome.__dict__, "state": state}
 
                     retry_env_exc = classify_environment_exception(outcome)
-                    if retry_env_exc is None and outcome.ok:
+                    # A build continuation can fail after the environment retry already saved its unit.
+                    if retry_env_exc is None and (outcome.ok or outcome.execution_mode == EXECUTION_MODE_BUILD):
                         final_env_exc = None
                         state["environment_error"] = None
                         self.store.append_event(
@@ -1950,6 +2027,7 @@ class Orchestrator:
                 state.get("diff_stats"),
                 allow_empty_diff=allow_empty_diff,
                 effective_files_changed=builder_delta_count,
+                has_build_unit=(state.get("checkpoints_summary") or {}).get("latest_stage") == "build_unit",
             )
             if inv_category is not None and inv_reason is not None:
                 cur_verify_repairs = int(quotas.get("verify_repair_count", 0))
@@ -2025,6 +2103,7 @@ class Orchestrator:
                 }
 
             # 8. Builder completed cleanly -> create stage-level framework checkpoint commit before VERIFYING
+            state["build_in_progress"] = False
             cp_stage = _stage_for_mode(exec_plan.execution_mode)
             cp_summary = str((outcome.structured_result or {}).get("summary") or f"Builder {exec_plan.execution_mode} round {repair_round}").strip()
             cp_entry = self._create_checkpoint_locked(
@@ -2840,7 +2919,31 @@ class Orchestrator:
             state["active_session"] = None
             state["verify_repair_streak"] = 0
             self._sync_diff_stats(state, wt, meta["base_commit"])
-            self.store.save_state(tid, state)
+            affected_ids = {target_cp_id, *rolled_back_ids}
+            rewound_build = any(
+                cp["stage"] == "build_unit" and cp["checkpoint_id"] in affected_ids
+                for cp in all_cps
+            )
+            if (
+                rolled_back_ids and rewound_build
+                and state["status"] in {STATE_VERIFYING, STATE_REVIEWING, STATE_COMPLETED}
+            ):
+                # The verified/reviewed tip was discarded. Resume the locked plan from the retained layer.
+                state["next_execution_mode"] = EXECUTION_MODE_BUILD
+                state["verification_summary"] = None
+                state["latest_review"] = None
+                state["delivery"] = {
+                    "committed": False, "completed": False, "commit": None, "final_commit": None,
+                    "branch": meta["branch"], "clean": rb_res["clean"],
+                    "checkpoints_count": state["checkpoints_summary"]["active_count"],
+                }
+                (tdir / "verification.json").unlink(missing_ok=True)
+                self.store.transition(
+                    tid, state, STATE_REVISING, event_type="build_rollback",
+                    message=f"Resume Build from {target_ref} after rollback: {reason}",
+                )
+            else:
+                self.store.save_state(tid, state)
 
             self.store.append_event(
                 tid,
