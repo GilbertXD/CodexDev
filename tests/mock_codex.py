@@ -16,10 +16,46 @@ def emit(event: dict) -> None:
     sys.stdout.flush()
 
 
-def main() -> int:
-    if len(sys.argv) < 2 or sys.argv[1] != "exec":
-        sys.stderr.write("mock_codex only supports 'exec' subcommand\n")
-        return 2
+def _parse_mock_argv(raw_argv: list[str]) -> argparse.Namespace:
+    """Parse both `codex exec [OPTS] -` and `codex exec [TOP_OPTS] resume [RESUME_OPTS] <SESSION_ID> -`."""
+    if "resume" in raw_argv:
+        idx = raw_argv.index("resume")
+        top_tokens = raw_argv[:idx]
+        res_tokens = raw_argv[idx + 1 :]
+
+        top_p = argparse.ArgumentParser(prog="codex exec (top)")
+        top_p.add_argument("-s", "--sandbox", default="workspace-write")
+        top_p.add_argument("-C", "--cd", required=True)
+        top_p.add_argument("--add-dir", action="append", default=[])
+        top_args = top_p.parse_args(top_tokens)
+
+        res_p = argparse.ArgumentParser(prog="codex exec resume")
+        res_p.add_argument("-m", "--model", required=True)
+        res_p.add_argument("--json", action="store_true")
+        res_p.add_argument("--output-schema", default=None)
+        res_p.add_argument("-o", "--output-last-message", required=True)
+        res_p.add_argument("--ephemeral", action="store_true")
+        res_p.add_argument("--disable", action="append", default=[])
+        res_p.add_argument("-c", "--config", action="append", default=[])
+        res_p.add_argument("session_id")
+        res_p.add_argument("prompt_arg", nargs="?", default="-")
+        res_args = res_p.parse_args(res_tokens)
+
+        return argparse.Namespace(
+            subcommand="resume",
+            session_id=res_args.session_id,
+            model=res_args.model,
+            sandbox=top_args.sandbox,
+            cd=top_args.cd,
+            json=res_args.json,
+            output_schema=res_args.output_schema,
+            output_last_message=res_args.output_last_message,
+            ephemeral=res_args.ephemeral,
+            disable=res_args.disable,
+            add_dir=top_args.add_dir,
+            config=res_args.config,
+            prompt_arg=res_args.prompt_arg,
+        )
 
     parser = argparse.ArgumentParser(prog="codex exec")
     parser.add_argument("-m", "--model", required=True)
@@ -33,7 +69,18 @@ def main() -> int:
     parser.add_argument("--add-dir", action="append", default=[])
     parser.add_argument("-c", "--config", action="append", default=[])
     parser.add_argument("prompt_arg", nargs="?", default="-")
-    args = parser.parse_args(sys.argv[2:])
+    args = parser.parse_args(raw_argv)
+    args.subcommand = "exec"
+    args.session_id = None
+    return args
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] != "exec":
+        sys.stderr.write("mock_codex only supports 'exec' subcommand\n")
+        return 2
+
+    args = _parse_mock_argv(sys.argv[2:])
 
     prompt = sys.stdin.read() if args.prompt_arg == "-" else args.prompt_arg
     wt = Path(args.cd)
@@ -41,19 +88,32 @@ def main() -> int:
     scenario = os.environ.get("MOCK_CODEX_SCENARIO", "success")
     record_file = os.environ.get("MOCK_CODEX_RECORD_FILE")
 
+    call_index = 1
     if record_file:
         rec_path = Path(record_file)
         history = []
         if rec_path.is_file():
             history = json.loads(rec_path.read_text(encoding="utf-8"))
+        call_index = len(history) + 1
+        effort_val = None
+        for c in args.config:
+            if c.startswith("model_reasoning_effort="):
+                effort_val = c.split("=", 1)[1].strip().strip('"')
         history.append(
             {
+                "subcommand": args.subcommand,
+                "session_id": args.session_id,
                 "model": args.model,
+                "reasoning_effort": effort_val,
                 "sandbox": args.sandbox,
                 "cd": str(wt),
-                "has_feedback": "REPAIR ROUND" in prompt,
+                "ephemeral": args.ephemeral,
+                "has_full_plan": "=== IMMUTABLE PLAN CONTRACT" in prompt or "=== UPDATED IMMUTABLE PLAN CONTRACT" in prompt,
+                "has_feedback": ("REPAIR ROUND" in prompt or "VERIFICATION REPAIR ROUND" in prompt or "REVIEW REPAIR ROUND" in prompt),
+                "has_review_feedback": "=== REVIEW REPAIR ROUND" in prompt,
+                "has_retained_work": "=== RETAINED WORK & REPLAN CONTEXT ===" in prompt,
                 "has_builder_checks": "=== BUILDER CHECKS ===" in prompt,
-                "has_env_retry": "=== ENVIRONMENT RETRY CONTEXT" in prompt,
+                "has_env_retry": "ENVIRONMENT RETRY CONTEXT" in prompt,
                 "prompt": prompt,
                 "prompt_len": len(prompt),
                 "add_dirs": args.add_dir,
@@ -66,7 +126,14 @@ def main() -> int:
         )
         rec_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
 
-    emit({"type": "thread.started", "thread_id": "mock-thread-001"})
+    # Simulate broken/missing session on resume before emitting thread.started / model progress
+    if scenario == "resume_corrupt_fallback" and args.subcommand == "resume":
+        emit({"type": "error", "message": f"failed to load session: session {args.session_id} not found"})
+        sys.stderr.write(f"Error: session {args.session_id} not found\n")
+        return 1
+
+    thread_id = args.session_id if args.subcommand == "resume" and args.session_id else f"mock-thread-{call_index:03d}"
+    emit({"type": "thread.started", "thread_id": thread_id})
     emit({"type": "turn.started"})
 
     if scenario == "timeout":
@@ -132,10 +199,16 @@ def main() -> int:
         time.sleep(30)
         return 1
 
-    is_repair = "REPAIR ROUND" in prompt
-    has_env_retry = "=== ENVIRONMENT RETRY CONTEXT" in prompt
+    is_repair = (
+        "REPAIR ROUND" in prompt
+        or "VERIFICATION REPAIR ROUND" in prompt
+        or "REVIEW REPAIR ROUND" in prompt
+        or "CONTINUE INCOMPLETE EXECUTION" in prompt
+    )
+    has_env_retry = "ENVIRONMENT RETRY CONTEXT" in prompt
     res_error_type = "none"
     res_error_detail = ""
+    res_plan_challenge = None
     custom_commands_run = None
 
     if scenario == "active_then_success":
@@ -399,6 +472,110 @@ def main() -> int:
         )
         summary = "Implemented square() in Node.js project."
 
+    elif scenario == "verify_repair_3_rounds":
+        # Build (call 1) -> bug; R1 resume (call 2) -> bug; R2 resume effort+ (call 3) -> bug; R3 fresh model+ (call 4) -> fix!
+        if args.subcommand == "exec" and "REPAIR ROUND" in prompt:
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+                encoding="utf-8",
+            )
+            summary = "Fixed multiply() on escalated fresh Verification Repair session."
+        else:
+            bug_val = call_index
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                f"def multiply(a: int, b: int) -> int:\n    return a + b + {bug_val}  # bug attempt {bug_val}\n",
+                encoding="utf-8",
+            )
+            summary = f"Attempt {bug_val} still buggy."
+
+    elif scenario == "resume_corrupt_fallback":
+        # Call 1 (Build) introduces bug; Call 2 (resume) fails above; Fallback Call 3 (exec) fixes it!
+        if "REPAIR ROUND" in prompt:
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+                encoding="utf-8",
+            )
+            summary = "Fixed bug after deterministic fallback from corrupt resume session."
+        else:
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return 0\n",
+                encoding="utf-8",
+            )
+            summary = "Initial buggy build."
+
+    elif scenario == "review_repair_then_pass":
+        if "=== REVIEW REPAIR ROUND" in prompt:
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    \"\"\"Multiply two integers.\"\"\"\n    return a * b\n",
+                encoding="utf-8",
+            )
+            summary = "Addressed review feedback cleanly in fresh session."
+        else:
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+                encoding="utf-8",
+            )
+            summary = "Initial build ready for review."
+
+    elif scenario == "plan_challenge_valid":
+        if "=== RETAINED WORK & REPLAN CONTEXT ===" in prompt or "PLANNER CLARIFICATION" in prompt or "Planner Verdict: Plan Challenge Rejected" in prompt:
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+                encoding="utf-8",
+            )
+            summary = "Completed implementation after Planner resolution."
+        else:
+            (wt / "draft_before_replan.txt").write_text("partial discovery\n", encoding="utf-8")
+            res_error_type = "plan_defect"
+            res_error_detail = "PLAN target API conflicts with existing test_calc.py signature."
+            res_plan_challenge = {
+                "claim": "Existing test_calc.py expects multiply(a, b) instead of prod(a, b).",
+                "evidence": ["test_calc.py:2 imports `multiply` from calc.py"],
+                "affected_criteria": ["Export multiply(a, b)"],
+                "suggested_adjustment": "Update PLAN.md to require `multiply(a, b)`.",
+                "worktree_modified": True,
+            }
+            summary = "Submitted evidence-backed plan challenge."
+
+    elif scenario == "plan_challenge_no_evidence":
+        if "Invalid Plan Challenge Rejected" in prompt:
+            (wt / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+                encoding="utf-8",
+            )
+            summary = "Completed implementation after invalid challenge was rejected."
+        else:
+            res_error_type = "plan_defect"
+            res_error_detail = "Unsubstantiated complaint"
+            res_plan_challenge = {
+                "claim": "I think the plan is hard",
+                "evidence": [],
+                "affected_criteria": [],
+                "suggested_adjustment": "",
+                "worktree_modified": False,
+            }
+            summary = "Attempted plan challenge without evidence."
+
+    elif scenario == "transient_mid_turn_fail_once":
+        if args.subcommand == "exec":
+            emit({"type": "item.completed", "item": {"type": "agent_message", "text": "Analyzing repo before crash"}})
+            emit({"type": "error", "message": "Mid-turn connection reset by peer"})
+            return 1
+        (wt / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        summary = "Resumed after mid-turn transient crash and completed."
+
     else:
         summary = f"Unknown scenario {scenario}"
 
@@ -418,7 +595,13 @@ def main() -> int:
         emit({"type": "turn.completed"})
 
     is_partial_noop = scenario == "partial_empty" or (scenario == "partial_then_success" and not is_repair)
-    if res_error_type != "none":
+    if res_plan_challenge is not None:
+        res_status = "plan_challenge"
+        res_files = ["draft_before_replan.txt"] if (wt / "draft_before_replan.txt").is_file() else []
+        res_criteria = [
+            {"criterion": "Implement requested behavior", "met": False, "evidence": res_error_detail}
+        ]
+    elif res_error_type != "none":
         res_status = "blocked"
         res_files = ["calc.py"] if (wt / "calc.py").is_file() else []
         res_criteria = [
@@ -459,6 +642,7 @@ def main() -> int:
         "risks_or_notes": [],
         "error_type": res_error_type,
         "error_detail": res_error_detail,
+        "plan_challenge": res_plan_challenge,
     }
     out_file.parent.mkdir(parents=True, exist_ok=True)
     out_file.write_text(json.dumps(result_obj, indent=2), encoding="utf-8")

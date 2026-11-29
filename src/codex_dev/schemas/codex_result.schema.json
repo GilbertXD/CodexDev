@@ -11,12 +11,20 @@
     "acceptance_criteria_status",
     "risks_or_notes",
     "error_type",
-    "error_detail"
+    "error_detail",
+    "plan_challenge"
   ],
   "properties": {
     "status": {
       "type": "string",
-      "enum": ["completed", "ready_for_verify", "partial", "blocked", "failed"]
+      "enum": [
+        "completed",
+        "ready_for_verify",
+        "partial",
+        "blocked",
+        "failed",
+        "plan_challenge"
+      ]
     },
     "summary": {
       "type": "string"
@@ -62,11 +70,36 @@
         "permission_denied",
         "missing_dependency",
         "environment_error",
-        "code_error"
+        "code_error",
+        "plan_defect"
       ]
     },
     "error_detail": {
       "type": "string"
+    },
+    "plan_challenge": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": [
+        "claim",
+        "evidence",
+        "affected_criteria",
+        "suggested_adjustment",
+        "worktree_modified"
+      ],
+      "properties": {
+        "claim": { "type": "string" },
+        "evidence": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "affected_criteria": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "suggested_adjustment": { "type": "string" },
+        "worktree_modified": { "type": "boolean" }
+      }
     }
   }
 }

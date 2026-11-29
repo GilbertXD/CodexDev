@@ -9,9 +9,25 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .checkpoints import (
+    append_checkpoint,
+    get_latest_active_checkpoint,
+    load_checkpoints,
+    mark_checkpoints_rolled_back,
+    resolve_checkpoint_ref,
+    save_checkpoints,
+    summarize_checkpoints,
+    update_checkpoint_review,
+    update_checkpoint_verification,
+)
 from .codex_runner import (
     CodexRunOutcome,
+    build_build_prompt,
     build_codex_prompt,
+    build_replan_prompt,
+    build_retry_prompt,
+    build_review_repair_prompt,
+    build_verify_repair_prompt,
     check_upstream_connectivity,
     classify_environment_exception,
     resolve_builder_writable_dirs,
@@ -28,16 +44,23 @@ from .config import (
     validate_sandbox_mode,
 )
 from .contract import (
+    list_plan_versions,
     save_immutable_contract,
     verify_contract_integrity,
 )
 from .models import (
     ALLOWED_EFFORTS,
     DISALLOWED_EFFORTS,
+    EXECUTION_MODE_BUILD,
+    EXECUTION_MODE_REPLAN,
+    EXECUTION_MODE_RETRY,
+    EXECUTION_MODE_REVIEW_REPAIR,
+    EXECUTION_MODE_VERIFY_REPAIR,
     InvalidModelError,
     make_model_history_entry,
     promote_policy_for_plan_scope,
     resolve_task_model_policy,
+    select_execution_plan,
     select_model_for_round,
 )
 from .state import (
@@ -62,9 +85,14 @@ from .state import (
 from .verifier import parse_env_assignments, run_dependency_prepare, run_independent_verification
 from .worktree import (
     commit_worktree_changes,
+    create_checkpoint_commit,
     create_isolated_worktree,
+    get_head_commit,
+    inspect_delta_changes,
     inspect_repo,
     inspect_worktree_changes,
+    is_worktree_clean,
+    rollback_worktree_to_commit,
 )
 
 
@@ -143,49 +171,99 @@ def _record_attempt_token_accounting(
     return tok
 
 
-def _hash_worktree_files(worktree_path: Path, rel_paths: list[str]) -> dict[str, str]:
-    """Capture SHA-256 digests of worktree files touched during pre-Builder preparation."""
-    digests: dict[str, str] = {}
-    for rel in rel_paths:
-        fpath = worktree_path / rel
-        if fpath.is_file():
-            try:
-                digests[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
-            except OSError:
-                digests[rel] = "unreadable"
-        else:
-            digests[rel] = "missing"
-    return digests
-
-
-def _count_builder_delta_files(
-    worktree_path: Path,
-    diff_stats: dict[str, Any] | None,
-    pre_builder_hashes: dict[str, str] | None,
-) -> int:
-    """Count worktree file changes attributable to Builder (excluding unchanged pre-prepare artifacts)."""
-    raw_count = int((diff_stats or {}).get("files_changed_count", 0))
-    if not pre_builder_hashes:
-        return raw_count
-
-    current_files = [
-        str(item["path"])
-        for item in ((diff_stats or {}).get("files") or [])
-        if isinstance(item, dict) and item.get("path")
+def _validate_plan_challenge(structured_result: dict[str, Any] | None) -> tuple[bool, dict[str, Any] | None, str]:
+    """Validate that a Builder `plan_challenge` contains substantive claim and concrete evidence."""
+    if not isinstance(structured_result, dict):
+        return (False, None, "Missing structured result for plan_challenge.")
+    raw = structured_result.get("plan_challenge")
+    if not isinstance(raw, dict):
+        return (
+            False,
+            None,
+            "Builder returned status='plan_challenge' without a structured `plan_challenge` object.",
+        )
+    claim = str(raw.get("claim") or "").strip()
+    raw_ev = raw.get("evidence")
+    evidence = [str(e).strip() for e in (raw_ev if isinstance(raw_ev, list) else []) if str(e).strip()]
+    affected = [
+        str(a).strip()
+        for a in (raw.get("affected_criteria") if isinstance(raw.get("affected_criteria"), list) else [])
+        if str(a).strip()
     ]
-    current_set = set(current_files)
-    delta = 0
-    for rel in current_files:
-        if rel not in pre_builder_hashes:
-            delta += 1
-            continue
-        cur_hash = _hash_worktree_files(worktree_path, [rel]).get(rel)
-        if cur_hash != pre_builder_hashes[rel]:
-            delta += 1
-    for pre_rel in pre_builder_hashes:
-        if pre_rel not in current_set:
-            delta += 1
-    return delta
+    suggested = str(raw.get("suggested_adjustment") or "").strip()
+    wt_modified = bool(raw.get("worktree_modified", False))
+
+    if len(claim) < 8:
+        return (
+            False,
+            None,
+            "Invalid plan_challenge: `claim` must clearly state the substantive PLAN defect (>= 8 chars).",
+        )
+    if not evidence:
+        return (
+            False,
+            None,
+            "Invalid plan_challenge: `evidence` must include at least one concrete file path, symbol, or command output.",
+        )
+    normalized = {
+        "claim": claim[:1200],
+        "evidence": evidence[:20],
+        "affected_criteria": affected[:15],
+        "suggested_adjustment": suggested[:1200],
+        "worktree_modified": wt_modified,
+    }
+    return (True, normalized, "")
+
+
+def _stage_for_mode(execution_mode: str) -> str:
+    return {
+        EXECUTION_MODE_BUILD: "post_build",
+        EXECUTION_MODE_VERIFY_REPAIR: "post_verify_repair",
+        EXECUTION_MODE_REVIEW_REPAIR: "post_review_repair",
+        EXECUTION_MODE_REPLAN: "post_replan",
+        EXECUTION_MODE_RETRY: "post_retry",
+    }.get(execution_mode, "post_build")
+
+
+def _format_retained_work_summary(
+    checkpoints: list[dict[str, Any]],
+    diff_info: dict[str, Any] | None,
+    *,
+    rollback_note: str | None = None,
+) -> str:
+    active = [cp for cp in checkpoints if cp.get("status") == "active"]
+    lines: list[str] = []
+    if rollback_note:
+        lines.append(f"- Controlled rollback: {rollback_note}")
+    if active:
+        lines.append(f"- Retained active checkpoints ({len(active)}):")
+        for cp in active[-8:]:
+            lines.append(
+                f"  - `{cp['checkpoint_id']}` (`{str(cp['commit_sha'])[:10]}` | stage=`{cp['stage']}` "
+                f"| plan=v{cp.get('plan_version', 1)} | verify=`{cp.get('verification_status', 'unverified')}`): "
+                f"{str(cp.get('summary') or '')[:140]}"
+            )
+    else:
+        lines.append("- Retained active checkpoints: none (worktree is at base commit).")
+    if isinstance(diff_info, dict) and int(diff_info.get("files_changed_count", 0)) > 0:
+        files = [str(f["path"]) for f in (diff_info.get("files") or []) if isinstance(f, dict) and f.get("path")]
+        lines.append(
+            f"- Cumulative retained diff vs base: {diff_info['files_changed_count']} file(s) "
+            f"(+{diff_info.get('total_insertions', 0)}/-{diff_info.get('total_deletions', 0)}): "
+            + ", ".join(f"`{p}`" for p in files[:25])
+        )
+    return "\n".join(lines)
+
+
+def _format_checkpoint_pointer(checkpoints: list[dict[str, Any]], base_commit: str) -> str:
+    latest = get_latest_active_checkpoint(checkpoints)
+    if latest:
+        return (
+            f"`{latest['checkpoint_id']}` @ `{str(latest['commit_sha'])[:12]}` "
+            f"(plan=v{latest.get('plan_version', 1)}, stage={latest.get('stage')}, "
+            f"verify={latest.get('verification_status')})"
+        )
+    return f"base @ `{base_commit[:12]}` (no checkpoints yet)"
 
 
 def _check_post_execution_invariants(
@@ -220,7 +298,7 @@ def _check_post_execution_invariants(
         detail = f" (Builder summary: {summary[:240]})" if summary else ""
         return (
             "empty_diff",
-            f"Builder exited with zero worktree file changes relative to prepared baseline{detail}; "
+            f"Builder exited with zero worktree file changes relative to pre-round checkpoint{detail}; "
             "refusing to run verification against an unchanged baseline.",
         )
 
@@ -375,6 +453,107 @@ class Orchestrator:
             "local_codex_cached_models": hints.get("cached_models") or [],
         }
 
+    def _sync_diff_stats(self, state: dict[str, Any], worktree_path: Path, base_commit: str) -> dict[str, Any] | None:
+        try:
+            diff_info = inspect_worktree_changes(worktree_path, base_commit, include_diff=False)
+            state["diff_stats"] = {
+                "files_changed_count": diff_info["files_changed_count"],
+                "total_insertions": diff_info["total_insertions"],
+                "total_deletions": diff_info["total_deletions"],
+                "added": diff_info["added"],
+                "modified": diff_info["modified"],
+                "deleted": diff_info["deleted"],
+                "renamed": diff_info["renamed"],
+                "untracked": diff_info["untracked"],
+                "files": diff_info["files"],
+            }
+            return diff_info
+        except Exception:
+            return None
+
+    def _create_checkpoint_locked(
+        self,
+        tid: str,
+        tdir: Path,
+        worktree_path: Path,
+        state: dict[str, Any],
+        *,
+        stage: str,
+        execution_mode: str,
+        summary: str,
+        verification_status: str = "unverified",
+        review_status: str = "pending",
+    ) -> dict[str, Any] | None:
+        """Create a deterministic Git checkpoint commit in the isolated worktree and record it in checkpoints.json."""
+        existing = load_checkpoints(tdir)
+        next_cp_id = f"cp-{len(existing) + 1:03d}"
+        plan_version = int(state.get("plan_version") or 1)
+        round_num = int(state.get("repair_round", 0))
+        attempt_num = int(state.get("execution_attempts", 0))
+        commit_subject = f"codex-dev({next_cp_id}/{stage}): {summary.strip()[:120]}"
+        commit_res = create_checkpoint_commit(
+            worktree_path,
+            commit_subject,
+            trailers={
+                "Codex-Dev-Task": tid,
+                "Codex-Dev-Checkpoint": next_cp_id,
+                "Codex-Dev-Stage": stage,
+                "Codex-Dev-Mode": execution_mode,
+                "Codex-Dev-Plan-Version": f"v{plan_version}",
+                "Codex-Dev-Round": str(round_num),
+            },
+        )
+        if not commit_res.get("committed"):
+            return None
+
+        entry = append_checkpoint(
+            tdir,
+            checkpoint_id=next_cp_id,
+            commit_sha=str(commit_res["commit"]),
+            parent_sha=str(commit_res["parent"]),
+            stage=stage,
+            execution_mode=execution_mode,
+            plan_version=plan_version,
+            plan_sha256=state.get("contract_sha256"),
+            round_num=round_num,
+            attempt=attempt_num,
+            summary=summary.strip()[:300],
+            files_changed=list(commit_res.get("files_changed") or []),
+            verification_status=verification_status,
+            review_status=review_status,
+        )
+        all_cps = load_checkpoints(tdir)
+        state["checkpoints_summary"] = summarize_checkpoints(all_cps)
+        self.store.append_event(
+            tid,
+            phase=state.get("current_phase") or "execute",
+            agent="Orchestrator (Checkpoint)",
+            event_type="checkpoint_created",
+            message=(
+                f"Created checkpoint {entry['checkpoint_id']} ({str(entry['commit_sha'])[:10]}, "
+                f"stage={stage}, mode={execution_mode}, plan=v{plan_version}, "
+                f"{len(entry['files_changed'])} file(s))"
+            ),
+            details={
+                "checkpoint_id": entry["checkpoint_id"],
+                "commit_sha": entry["commit_sha"],
+                "stage": stage,
+                "execution_mode": execution_mode,
+                "plan_version": plan_version,
+                "verification_status": verification_status,
+                "files_changed": entry["files_changed"][:30],
+            },
+        )
+        self.store.append_execution_log(
+            tid,
+            f"Checkpoint Created — `{entry['checkpoint_id']}` ({stage})",
+            f"- Commit: `{entry['commit_sha']}` (parent `{str(entry['parent_sha'])[:12]}`)\n"
+            f"- Mode: `{execution_mode}` | Plan: `v{plan_version}` | Verify: `{verification_status}`\n"
+            f"- Summary: {entry['summary']}\n"
+            f"- Files ({len(entry['files_changed'])}): {', '.join(f'`{f}`' for f in entry['files_changed'][:20]) or '(none)'}\n",
+        )
+        return entry
+
     def init_task(
         self,
         *,
@@ -388,6 +567,9 @@ class Orchestrator:
         reasoning_effort: str | None = None,
         lock_effort: bool | None = None,
         max_repair_rounds: int | None = None,
+        max_verify_repairs: int | None = None,
+        max_review_repairs: int | None = None,
+        max_replan_rounds: int | None = None,
         verify_commands: list[str] | None = None,
         verify_env: list[str] | dict[str, str] | None = None,
         prepare_commands: list[str] | None = None,
@@ -430,7 +612,23 @@ class Orchestrator:
         )
 
         created_at = utc_now()
-        max_repairs = int(max_repair_rounds if max_repair_rounds is not None else cfg.get("max_repair_rounds", 3))
+        eff_max_verify = int(
+            max_verify_repairs
+            if max_verify_repairs is not None
+            else (max_repair_rounds if max_repair_rounds is not None else cfg.get("max_verify_repairs", 4))
+        )
+        eff_max_review = int(
+            max_review_repairs
+            if max_review_repairs is not None
+            else (max_repair_rounds if max_repair_rounds is not None else cfg.get("max_review_repairs", 3))
+        )
+        eff_max_replan = int(
+            max_replan_rounds if max_replan_rounds is not None else cfg.get("max_replan_rounds", 2)
+        )
+        eff_resume_rounds = max(0, int(cfg.get("verify_repair_resume_rounds", 2)))
+        max_repairs = int(
+            max_repair_rounds if max_repair_rounds is not None else max(eff_max_verify, eff_max_review)
+        )
         max_env_retries = min(1, max(0, int(cfg.get("max_env_retries", 1))))
         builder_cfg = cfg.get("builder") if isinstance(cfg.get("builder"), dict) else {}
         _, _, init_writable_dirs = resolve_builder_writable_dirs(
@@ -475,6 +673,25 @@ class Orchestrator:
                 "verify": "pending",
                 "review": "pending",
             },
+            "plan_version": 0,
+            "execution_mode": EXECUTION_MODE_BUILD,
+            "next_execution_mode": EXECUTION_MODE_BUILD,
+            "next_retry_prefer_resume": False,
+            "next_retry_kind": None,
+            "session_strategy": "new",
+            "active_session": None,
+            "verify_repair_streak": 0,
+            "verify_repair_resume_rounds": eff_resume_rounds,
+            "quotas": {
+                "verify_repair_count": 0,
+                "max_verify_repairs": eff_max_verify,
+                "review_repair_count": 0,
+                "max_review_repairs": eff_max_review,
+                "replan_count": 0,
+                "max_replan_rounds": eff_max_replan,
+                "retry_count": 0,
+                "max_env_retries": max_env_retries,
+            },
             "model_policy": task_model_policy,
             "model_history": [],
             "repair_round": 0,
@@ -485,11 +702,16 @@ class Orchestrator:
             "environment_error": None,
             "sandbox_boundary": initial_boundary,
             "locked_sandbox_boundary": None,
-            "pre_builder_file_hashes": {},
+            "prepare_head_sha": repo_info["base_commit"],
             "pre_prepare_allowed_files": [],
             "execution_attempts": 0,
             "failure_category": None,
             "last_error": None,
+            "pending_plan_challenge": None,
+            "retained_work_summary": None,
+            "replan_reason": None,
+            "rebuttal_note": None,
+            "checkpoints_summary": summarize_checkpoints([]),
             "token_usage": {
                 "input_tokens": 0,
                 "cached_input_tokens": 0,
@@ -517,8 +739,12 @@ class Orchestrator:
             "latest_review": None,
             "delivery": {
                 "committed": False,
+                "completed": False,
                 "commit": None,
+                "final_commit": None,
                 "branch": wt_info["branch"],
+                "clean": True,
+                "checkpoints_count": 0,
             },
             "created_at": created_at,
             "updated_at": created_at,
@@ -528,6 +754,7 @@ class Orchestrator:
             atomic_write_json(tdir / "task.json", task_meta)
             atomic_write_json(tdir / "state.json", initial_state)
             atomic_write_json(tdir / "reviews.json", [])
+            save_checkpoints(tdir, [])
             atomic_write_text(
                 tdir / "EXECUTION_LOG.md",
                 f"# Execution Log — {task_meta['name']} (`{tid}`)\n\n"
@@ -565,8 +792,10 @@ class Orchestrator:
         prepare_commands: list[str] | None = None,
         target_files: list[str] | None = None,
         allow_replan: bool = False,
+        replan_reason: str | None = None,
+        retained_checkpoint_id: str | None = None,
     ) -> dict[str, Any]:
-        """Save immutable PLAN.md contract and transition CREATED -> PLANNED."""
+        """Save versioned immutable PLAN.md contract and transition CREATED/BLOCKED/FAILED -> PLANNED."""
         tid = self.resolve_task_id(task_id)
         tdir = self.store.task_dir(tid)
         parsed_verify_env = parse_env_assignments(verify_env)
@@ -587,11 +816,29 @@ class Orchestrator:
                 explicit_prepare_commands=effective_prepare,
                 explicit_target_files=target_files,
                 allow_replan=allow_replan,
+                replan_reason=replan_reason,
+                retained_checkpoint_id=retained_checkpoint_id,
             )
+            plan_ver = int(contract.get("plan_version") or contract.get("version") or 1)
+            state["plan_version"] = plan_ver
             state["contract_sha256"] = contract["plan_sha256"]
             state["acceptance_criteria"] = contract["acceptance_criteria"]
+            state["out_of_scope"] = contract.get("out_of_scope") or []
             state["environment_requirements"] = contract.get("environment_requirements") or []
             state["env_prepared"] = False
+            state["pending_plan_challenge"] = None
+            state["rebuttal_note"] = None
+
+            if allow_replan and plan_ver > 1:
+                state["next_execution_mode"] = EXECUTION_MODE_REPLAN
+                state["active_session"] = None
+                state["verify_repair_streak"] = 0
+                state["replan_reason"] = replan_reason
+                checkpoints = load_checkpoints(tdir)
+                wt_diff = self._sync_diff_stats(state, Path(meta["worktree_path"]), meta["base_commit"])
+                state["retained_work_summary"] = _format_retained_work_summary(checkpoints, wt_diff)
+            else:
+                state["next_execution_mode"] = EXECUTION_MODE_BUILD
 
             cfg = load_config(repo_path=Path(meta["repo_path"]), home_dir=self.home_dir)
             hints = read_local_codex_hints()
@@ -607,12 +854,14 @@ class Orchestrator:
                 state,
                 STATE_PLANNED,
                 event_type="plan_saved",
-                message=f"Saved immutable PLAN.md contract ({len(contract['acceptance_criteria'])} acceptance criteria)",
+                message=f"Saved immutable PLAN.md v{plan_ver} contract ({len(contract['acceptance_criteria'])} acceptance criteria)",
                 details={
+                    "plan_version": plan_ver,
                     "plan_sha256": contract["plan_sha256"],
                     "acceptance_criteria_count": len(contract["acceptance_criteria"]),
                     "target_files": contract["target_files"],
                     "environment_requirements": contract.get("environment_requirements") or [],
+                    "replan": bool(allow_replan and plan_ver > 1),
                 },
             )
             if promotion.get("promoted"):
@@ -627,10 +876,11 @@ class Orchestrator:
             env_reqs = contract.get("environment_requirements") or []
             self.store.append_execution_log(
                 tid,
-                "Plan Contract Locked",
-                f"- SHA-256: `{contract['plan_sha256']}`\n"
+                f"Plan Contract v{plan_ver} Locked",
+                f"- Plan version: `v{plan_ver}` | SHA-256: `{contract['plan_sha256']}`\n"
                 f"- Acceptance criteria: {len(contract['acceptance_criteria'])}\n"
                 f"- Target files: {', '.join(contract['target_files']) or '(unspecified)'}\n"
+                + (f"- Replan reason: {replan_reason}\n" if replan_reason else "")
                 + (f"- Environment requirements: {'; '.join(env_reqs)}\n" if env_reqs else "")
                 + (
                     f"- Scope auto-promotion: {promotion['reason']}\n"
@@ -750,9 +1000,25 @@ class Orchestrator:
                 "prepare": prep_report,
             }
 
-        post_prep_files = list(prep_report.get("post_prepare_changed_files") or [])
-        if int(state.get("execution_attempts", 0)) == 0:
-            state["pre_builder_file_hashes"] = _hash_worktree_files(worktree_path, post_prep_files)
+        # On initial pre-Builder prepare (before any Builder execution attempt), capture prepare outputs
+        # as a clean `post_prepare` checkpoint so Builder's delta is cleanly measured relative to HEAD.
+        if int(state.get("execution_attempts", 0)) == 0 and not is_worktree_clean(worktree_path):
+            cp = self._create_checkpoint_locked(
+                tid,
+                tdir,
+                worktree_path,
+                state,
+                stage="post_prepare",
+                execution_mode="prepare",
+                summary=f"Pre-Builder dependency/environment preparation ({prep_report['command_source']})",
+                verification_status="not_applicable",
+                review_status="pending",
+            )
+            if cp:
+                state["prepare_head_sha"] = cp["commit_sha"]
+        elif int(state.get("execution_attempts", 0)) == 0:
+            state["prepare_head_sha"] = get_head_commit(worktree_path)
+
         merged_allowed = sorted(
             set(state.get("pre_prepare_allowed_files") or [])
             | set(prep_report.get("generated_allowed_files") or [])
@@ -770,8 +1036,15 @@ class Orchestrator:
             "dependency_prepare_failure",
             "environment_failure",
         }:
+            was_env_failure = state.get("failure_category") == "environment_failure"
             state["env_retry_count"] = 0
             state["environment_error"] = None
+            if was_env_failure:
+                # Host prepare resolved missing dep/env issue -> retry in clean fresh session with preserved worktree
+                state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                state["next_retry_prefer_resume"] = False
+                state["next_retry_kind"] = "environment"
+                state["active_session"] = None
             resume_state = STATE_REVISING if int(state.get("repair_round", 0)) > 0 else STATE_PLANNED
             self.store.transition(
                 tid,
@@ -929,28 +1202,40 @@ class Orchestrator:
                     },
                 )
 
+            # 4. Determine Execution Mode, Session Strategy, and (Model, Effort) Plan
             repair_round = int(state.get("repair_round", 0))
-            prev_failure_category = state.get("failure_category")
-            non_escalating_prev = prev_failure_category in {
-                "environment_failure",
-                "dependency_prepare_failure",
-                "upstream_connectivity_failure",
-            }
-            should_escalate = escalate_model or (
-                repair_round > 0
-                and state["model_policy"].get("mode") == "auto"
-                and not non_escalating_prev
+            quotas = state.setdefault(
+                "quotas",
+                {
+                    "verify_repair_count": 0,
+                    "max_verify_repairs": int(state.get("max_repair_rounds", 4)),
+                    "review_repair_count": 0,
+                    "max_review_repairs": int(state.get("max_repair_rounds", 3)),
+                    "replan_count": 0,
+                    "max_replan_rounds": 2,
+                    "retry_count": 0,
+                    "max_env_retries": int(state.get("max_env_retries", 1)),
+                },
             )
+            exec_mode = str(state.get("next_execution_mode") or EXECUTION_MODE_BUILD)
+            retry_prefer_resume = bool(state.get("next_retry_prefer_resume", False))
+            retry_kind = str(state.get("next_retry_kind") or "environment")
+            verify_streak = int(state.get("verify_repair_streak", 0))
+            max_verify_resume = int(state.get("verify_repair_resume_rounds", cfg.get("verify_repair_resume_rounds", 2)))
+            active_session = state.get("active_session") if isinstance(state.get("active_session"), dict) else None
 
             try:
-                selection = select_model_for_round(
+                exec_plan = select_execution_plan(
                     state["model_policy"],
                     cfg,
-                    repair_round=repair_round,
+                    execution_mode=exec_mode,
+                    verify_repair_streak=verify_streak,
+                    max_verify_resume_rounds=max_verify_resume,
+                    active_session=active_session,
+                    retry_prefer_resume=retry_prefer_resume,
                     override_model=override_model,
                     override_effort=override_effort,
-                    escalate=should_escalate,
-                    failure_category=prev_failure_category,
+                    explicit_escalate=escalate_model,
                     cached_models=hints.get("cached_models") or None,
                 )
             except InvalidModelError as exc:
@@ -965,6 +1250,9 @@ class Orchestrator:
                 )
                 raise
 
+            selection = exec_plan.selection
+            state["execution_mode"] = exec_plan.execution_mode
+            state["session_strategy"] = exec_plan.session_strategy
             state["model_policy"]["current_model"] = selection.model
             if selection.reasoning_effort:
                 state["model_policy"]["current_reasoning_effort"] = selection.reasoning_effort
@@ -977,10 +1265,14 @@ class Orchestrator:
                 STATE_EXECUTING,
                 event_type="builder_started",
                 message=(
-                    f"Handing off to Codex CLI Builder (round {repair_round}, attempt {next_attempt_preview}, "
+                    f"Handing off to Codex CLI Builder (mode={exec_plan.execution_mode}, "
+                    f"session={exec_plan.session_strategy}, round {repair_round}, attempt {next_attempt_preview}, "
                     f"model={selection.model}, effort={selection.reasoning_effort or 'default'}): {selection.reason}"
                 ),
                 details={
+                    "execution_mode": exec_plan.execution_mode,
+                    "session_strategy": exec_plan.session_strategy,
+                    "resume_session_id": exec_plan.resume_session_id,
                     "round": repair_round,
                     "attempt": next_attempt_preview,
                     "model": selection.model,
@@ -994,11 +1286,18 @@ class Orchestrator:
                 },
             )
 
-            plan_text = (tdir / "PLAN.md").read_text(encoding="utf-8")
+            plan_path = tdir / "PLAN.md"
+            plan_text = plan_path.read_text(encoding="utf-8")
             contract_doc = read_json(tdir / "contract.json") or {}
+            plan_version = int(contract_doc.get("plan_version") or contract_doc.get("version") or state.get("plan_version") or 1)
             builder_checks = list(contract_doc.get("builder_checks") or [])
+            target_files = list(contract_doc.get("target_files") or [])
+            out_of_scope = list(contract_doc.get("out_of_scope") or [])
+            acceptance_criteria = list(contract_doc.get("acceptance_criteria") or [])
             feedback_path = tdir / "FEEDBACK.md"
-            feedback_text = feedback_path.read_text(encoding="utf-8") if feedback_path.is_file() else None
+            feedback_text = feedback_path.read_text(encoding="utf-8") if feedback_path.is_file() else ""
+            checkpoints_before = load_checkpoints(tdir)
+            pre_round_head = get_head_commit(worktree_path)
 
             eff_timeout, eff_idle_timeout = resolve_codex_timeouts(
                 cfg,
@@ -1013,25 +1312,163 @@ class Orchestrator:
                 state["token_usage"] = _merge_token_totals(state.get("token_usage"), usage)
                 self.store.save_state(tid, state)
 
+            def _compose_prompts(
+                *,
+                mode: str,
+                is_resume: bool,
+                env_retry_feedback: str | None = None,
+                eff_retry_kind: str = "environment",
+            ) -> tuple[str, str | None]:
+                """Return (primary_prompt, fallback_new_session_prompt)."""
+                if mode == EXECUTION_MODE_RETRY:
+                    ctx = (
+                        env_retry_feedback
+                        or (
+                            (tdir / "ENV_RETRY_CONTEXT.md").read_text(encoding="utf-8")
+                            if (tdir / "ENV_RETRY_CONTEXT.md").is_file()
+                            else ""
+                        )
+                        or feedback_text
+                        or "Previous attempt was interrupted before completion. Continue cleanly within the locked sandbox."
+                    )
+                    prim = build_retry_prompt(
+                        task_name=meta["name"],
+                        retry_context=ctx,
+                        worktree_path=worktree_path,
+                        is_resume=is_resume,
+                        retry_kind=eff_retry_kind,
+                        plan_text=None if is_resume else plan_text,
+                        plan_version=plan_version,
+                        feedback_text=feedback_text if (not is_resume and repair_round > 0 and eff_retry_kind == "environment") else None,
+                        writable_dirs=locked_writable_dirs,
+                        builder_checks=builder_checks or None,
+                        builder_network_access=locked_network_access,
+                    )
+                    fb = (
+                        build_retry_prompt(
+                            task_name=meta["name"],
+                            retry_context=ctx,
+                            worktree_path=worktree_path,
+                            is_resume=False,
+                            retry_kind=eff_retry_kind,
+                            plan_text=plan_text,
+                            plan_version=plan_version,
+                            feedback_text=feedback_text if repair_round > 0 else None,
+                            writable_dirs=locked_writable_dirs,
+                            builder_checks=builder_checks or None,
+                            builder_network_access=locked_network_access,
+                        )
+                        if is_resume
+                        else None
+                    )
+                    return prim, fb
+
+                if mode == EXECUTION_MODE_VERIFY_REPAIR:
+                    cp_ptr = _format_checkpoint_pointer(checkpoints_before, meta["base_commit"])
+                    prim = build_verify_repair_prompt(
+                        task_name=meta["name"],
+                        verification_feedback=feedback_text or "Independent verification failed. Inspect and fix all failures.",
+                        repair_round=repair_round,
+                        worktree_path=worktree_path,
+                        is_resume=is_resume,
+                        plan_text=None if is_resume else plan_text,
+                        plan_version=plan_version,
+                        writable_dirs=locked_writable_dirs,
+                        builder_checks=builder_checks or None,
+                        builder_network_access=locked_network_access,
+                        checkpoint_summary=cp_ptr,
+                    )
+                    fb = (
+                        build_verify_repair_prompt(
+                            task_name=meta["name"],
+                            verification_feedback=feedback_text or "Independent verification failed. Inspect and fix all failures.",
+                            repair_round=repair_round,
+                            worktree_path=worktree_path,
+                            is_resume=False,
+                            plan_text=plan_text,
+                            plan_version=plan_version,
+                            writable_dirs=locked_writable_dirs,
+                            builder_checks=builder_checks or None,
+                            builder_network_access=locked_network_access,
+                            checkpoint_summary=cp_ptr,
+                        )
+                        if is_resume
+                        else None
+                    )
+                    return prim, fb
+
+                if mode == EXECUTION_MODE_REVIEW_REPAIR:
+                    cur_files = [
+                        str(f["path"])
+                        for f in (state.get("diff_stats") or {}).get("files", [])
+                        if isinstance(f, dict) and f.get("path")
+                    ]
+                    prim = build_review_repair_prompt(
+                        task_name=meta["name"],
+                        review_feedback=feedback_text or "Address all requested code review changes.",
+                        repair_round=repair_round,
+                        worktree_path=worktree_path,
+                        writable_dirs=locked_writable_dirs,
+                        builder_network_access=locked_network_access,
+                        target_files=target_files or None,
+                        out_of_scope=out_of_scope or None,
+                        acceptance_criteria=acceptance_criteria or None,
+                        builder_checks=builder_checks or None,
+                        checkpoint_pointer=_format_checkpoint_pointer(checkpoints_before, meta["base_commit"]),
+                        changed_files=cur_files or None,
+                        plan_file_path=plan_path,
+                    )
+                    return prim, None
+
+                if mode == EXECUTION_MODE_REPLAN:
+                    retained = str(state.get("retained_work_summary") or "").strip()
+                    if not retained:
+                        wt_diff = inspect_worktree_changes(worktree_path, meta["base_commit"], include_diff=False)
+                        retained = _format_retained_work_summary(checkpoints_before, wt_diff)
+                    prim = build_replan_prompt(
+                        task_name=meta["name"],
+                        plan_text=plan_text,
+                        plan_version=plan_version,
+                        worktree_path=worktree_path,
+                        retained_summary=retained,
+                        replan_reason=state.get("replan_reason"),
+                        writable_dirs=locked_writable_dirs,
+                        builder_checks=builder_checks or None,
+                        builder_network_access=locked_network_access,
+                    )
+                    return prim, None
+
+                # Default: BUILD mode
+                prim = build_build_prompt(
+                    task_name=meta["name"],
+                    plan_text=plan_text,
+                    plan_version=plan_version,
+                    worktree_path=worktree_path,
+                    writable_dirs=locked_writable_dirs,
+                    builder_checks=builder_checks or None,
+                    builder_network_access=locked_network_access,
+                    rebuttal_note=state.get("rebuttal_note"),
+                )
+                return prim, None
+
             def _run_single_builder_attempt(
                 *,
+                attempt_mode: str,
+                attempt_resume_id: str | None,
                 env_retry_feedback: str | None = None,
                 is_env_retry: bool = False,
+                eff_retry_kind: str = "environment",
             ) -> CodexRunOutcome:
                 attempt_num = int(state.get("execution_attempts", 0)) + 1
                 state["execution_attempts"] = attempt_num
                 self.store.save_state(tid, state)
 
-                prompt = build_codex_prompt(
-                    task_name=meta["name"],
-                    plan_text=plan_text,
-                    feedback_text=feedback_text,
-                    repair_round=repair_round,
-                    worktree_path=worktree_path,
-                    writable_dirs=locked_writable_dirs,
-                    builder_checks=builder_checks or None,
-                    builder_network_access=locked_network_access,
+                is_res = bool(attempt_resume_id)
+                primary_prompt, fb_prompt = _compose_prompts(
+                    mode=attempt_mode,
+                    is_resume=is_res,
                     env_retry_feedback=env_retry_feedback,
+                    eff_retry_kind=eff_retry_kind,
                 )
 
                 att_outcome = run_codex_exec(
@@ -1042,7 +1479,7 @@ class Orchestrator:
                     model=selection.model,
                     sandbox_mode=sandbox_mode,
                     reasoning_effort=selection.reasoning_effort,
-                    prompt=prompt,
+                    prompt=primary_prompt,
                     timeout_sec=eff_timeout,
                     repair_round=repair_round,
                     attempt=attempt_num,
@@ -1056,8 +1493,25 @@ class Orchestrator:
                     builder_isolation=locked_isolation,
                     builder_network_access=locked_network_access,
                     max_consecutive_transport_errors=int(builder_cfg.get("max_consecutive_transport_errors", 5)),
+                    execution_mode=attempt_mode,
+                    resume_session_id=attempt_resume_id,
+                    fallback_prompt=fb_prompt,
                     on_token_usage=_live_usage_cb,
                 )
+
+                state["session_strategy"] = att_outcome.session_strategy
+                if att_outcome.thread_id:
+                    prev_sess = state.get("active_session") if isinstance(state.get("active_session"), dict) else {}
+                    same_tid = prev_sess.get("thread_id") == att_outcome.thread_id
+                    state["active_session"] = {
+                        "thread_id": att_outcome.thread_id,
+                        "model": selection.model,
+                        "reasoning_effort": selection.reasoning_effort,
+                        "plan_version": plan_version,
+                        "mode": attempt_mode,
+                        "turns": (int(prev_sess.get("turns", 0)) + 1) if same_tid else 1,
+                        "updated_at": utc_now(),
+                    }
 
                 state["token_usage"] = _record_attempt_token_accounting(
                     state.get("token_usage"),
@@ -1076,6 +1530,9 @@ class Orchestrator:
                             f"retaining model '{selection.model}' and effort '{selection.reasoning_effort}' (no escalation, permissions unchanged)."
                         ),
                         token_usage=att_outcome.token_usage,
+                        execution_mode=EXECUTION_MODE_RETRY,
+                        session_strategy=att_outcome.session_strategy,
+                        thread_id=att_outcome.thread_id,
                     )
                     history_entry["locked"] = selection.locked
                     history_entry["reasoning_effort"] = selection.reasoning_effort
@@ -1086,6 +1543,9 @@ class Orchestrator:
                         role="builder",
                         selection=selection,
                         token_usage=att_outcome.token_usage,
+                        execution_mode=attempt_mode,
+                        session_strategy=att_outcome.session_strategy,
+                        thread_id=att_outcome.thread_id,
                     )
                     history_entry["env_retry"] = False
                 history_entry["attempt"] = attempt_num
@@ -1093,26 +1553,15 @@ class Orchestrator:
                     history_entry["estimated_token_usage"] = att_outcome.estimated_token_usage
                 state.setdefault("model_history", []).append(history_entry)
 
-                try:
-                    diff_info = inspect_worktree_changes(worktree_path, meta["base_commit"], include_diff=False)
-                    state["diff_stats"] = {
-                        "files_changed_count": diff_info["files_changed_count"],
-                        "total_insertions": diff_info["total_insertions"],
-                        "total_deletions": diff_info["total_deletions"],
-                        "added": diff_info["added"],
-                        "modified": diff_info["modified"],
-                        "deleted": diff_info["deleted"],
-                        "renamed": diff_info["renamed"],
-                        "untracked": diff_info["untracked"],
-                        "files": diff_info["files"],
-                    }
-                except Exception:
-                    pass
+                self._sync_diff_stats(state, worktree_path, meta["base_commit"])
 
                 retry_tag = " [Environment Retry]" if is_env_retry else ""
                 self.store.append_execution_log(
                     tid,
-                    f"Builder Round {repair_round} Attempt {attempt_num}{retry_tag} ({selection.model})",
+                    f"Builder Round {repair_round} Attempt {attempt_num}{retry_tag} ({attempt_mode}/{att_outcome.session_strategy} · {selection.model})",
+                    f"- Mode: `{attempt_mode}` | Session: `{att_outcome.session_strategy}`"
+                    + (f" (`{att_outcome.thread_id}`)" if att_outcome.thread_id else "")
+                    + "\n"
                     f"- Exit code: `{att_outcome.exit_code}` | Duration: `{att_outcome.duration_sec}s` "
                     f"(timeout={eff_timeout}s, idle_timeout={eff_idle_timeout}s)\n"
                     f"- Sandbox: `{sandbox_mode}` (network_access=`{locked_network_access}`)\n"
@@ -1124,7 +1573,17 @@ class Orchestrator:
                 )
                 return att_outcome
 
-            outcome = _run_single_builder_attempt(is_env_retry=False)
+            outcome = _run_single_builder_attempt(
+                attempt_mode=exec_plan.execution_mode,
+                attempt_resume_id=exec_plan.resume_session_id,
+                is_env_retry=False,
+                eff_retry_kind=retry_kind,
+            )
+
+            # Clear one-shot retry hints once attempted (re-set below if another retry is needed)
+            state["next_retry_prefer_resume"] = False
+            state["next_retry_kind"] = None
+            state["rebuttal_note"] = None
 
             if outcome.cancelled:
                 self.store.transition(
@@ -1140,13 +1599,21 @@ class Orchestrator:
 
             if outcome.failure_category == "upstream_connectivity_failure":
                 err_msg = (outcome.error_message or "Codex CLI upstream connectivity failure.")[:800]
+                if outcome.has_model_progress and outcome.thread_id:
+                    state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                    state["next_retry_prefer_resume"] = True
+                    state["next_retry_kind"] = "transient"
+                else:
+                    # Preserve original mode for clean restart without burning quotas or escalating
+                    state["next_execution_mode"] = exec_plan.execution_mode
+                    state["next_retry_prefer_resume"] = False
                 self.store.transition(
                     tid,
                     state,
                     STATE_BLOCKED,
                     event_type="upstream_connectivity_blocked",
                     message=(
-                        f"Builder aborted due to upstream connectivity failure (repair round & env_retry_count preserved): "
+                        f"Builder aborted due to upstream connectivity failure (quotas preserved): "
                         f"{err_msg[:300]}"
                     ),
                     failure_category="upstream_connectivity_failure",
@@ -1167,7 +1634,7 @@ class Orchestrator:
                     "state": state,
                 }
 
-            # 4. Separate Environment Exception Handling (max 1 automatic retry, no model escalation, no permission expansion, no repair_round consumed)
+            # 5. Separate Environment Exception Handling (max 1 automatic retry, no model escalation, no permission expansion, no repair/replan quota consumed)
             env_exc = classify_environment_exception(outcome)
             if env_exc is not None:
                 first_env_exc = env_exc
@@ -1193,6 +1660,7 @@ class Orchestrator:
                 final_env_exc: dict[str, Any] | None = first_env_exc
                 if env_retry_count < max_env_retries:
                     state["env_retry_count"] = env_retry_count + 1
+                    quotas["retry_count"] = int(quotas.get("retry_count", 0)) + 1
                     changed_paths = [
                         str(f["path"])
                         for f in (state.get("diff_stats") or {}).get("files", [])
@@ -1212,7 +1680,8 @@ class Orchestrator:
                         event_type="environment_retry_started",
                         message=(
                             f"Starting environment retry {state['env_retry_count']}/{max_env_retries} "
-                            f"(model={selection.model}, effort={selection.reasoning_effort}, repair_round={repair_round} unchanged, permissions unchanged)."
+                            f"(mode=retry, session=new, model={selection.model}, effort={selection.reasoning_effort}, "
+                            f"repair_round={repair_round} unchanged, permissions unchanged)."
                         ),
                         details={
                             "env_retry_count": state["env_retry_count"],
@@ -1225,7 +1694,13 @@ class Orchestrator:
                         },
                     )
 
-                    outcome = _run_single_builder_attempt(env_retry_feedback=env_fb, is_env_retry=True)
+                    outcome = _run_single_builder_attempt(
+                        attempt_mode=EXECUTION_MODE_RETRY,
+                        attempt_resume_id=None,
+                        env_retry_feedback=env_fb,
+                        is_env_retry=True,
+                        eff_retry_kind="environment",
+                    )
                     jsonl_paths.append(outcome.raw_jsonl_path)
 
                     if outcome.cancelled:
@@ -1297,6 +1772,9 @@ class Orchestrator:
                     }
                     atomic_write_json(tdir / "ENVIRONMENT_REPORT.json", env_report)
                     state["environment_error"] = env_report
+                    state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                    state["next_retry_prefer_resume"] = False
+                    state["next_retry_kind"] = "environment"
                     err_headline = f"[{final_env_exc['kind']}] {final_env_exc['detail']}"
                     self.store.append_execution_log(
                         tid,
@@ -1337,6 +1815,10 @@ class Orchestrator:
                     }
 
             if not outcome.ok:
+                if outcome.thread_id and outcome.has_model_progress and outcome.failure_category in {"execution_failure", "timeout"}:
+                    state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                    state["next_retry_prefer_resume"] = True
+                    state["next_retry_kind"] = "transient"
                 target_st = STATE_BLOCKED if outcome.failure_category == "builder_blocked" else STATE_FAILED
                 self.store.transition(
                     tid,
@@ -1350,13 +1832,119 @@ class Orchestrator:
                 )
                 return {"ok": False, "task_id": tid, "outcome": outcome.__dict__, "state": state}
 
-            # 5. Deterministic post-execution invariant guard: reject partial/no-op exits before verify
+            # 6. Structured Plan Challenge Gate (Replan trigger with strict evidence validation)
+            sr_status = str((outcome.structured_result or {}).get("status") or "").strip().lower()
+            if sr_status == "plan_challenge":
+                valid_ch, normalized_ch, ch_err = _validate_plan_challenge(outcome.structured_result)
+                if not valid_ch or normalized_ch is None:
+                    self.store.append_event(
+                        tid,
+                        phase="execute",
+                        agent="Orchestrator",
+                        event_type="plan_challenge_rejected_invalid",
+                        message=f"Rejected invalid plan_challenge without substantive evidence: {ch_err}",
+                        details={"reason": ch_err},
+                    )
+                    fb_invalid = (
+                        "# Invalid Plan Challenge Rejected by Framework\n\n"
+                        f"Your `status: \"plan_challenge\"` submission was rejected: {ch_err}\n\n"
+                        "## Required Action\n"
+                        "- Either complete the implementation according to the locked PLAN.md, OR\n"
+                        "- Re-submit `status: \"plan_challenge\"` with concrete file paths, symbol names, or command outputs proving a substantive PLAN defect.\n"
+                    )
+                    atomic_write_text(tdir / "FEEDBACK.md", fb_invalid)
+                    state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                    state["next_retry_prefer_resume"] = bool(outcome.thread_id)
+                    state["next_retry_kind"] = "challenge_rebuttal"
+                    self.store.transition(
+                        tid,
+                        state,
+                        STATE_REVISING,
+                        event_type="plan_challenge_invalid",
+                        message=f"Builder submitted invalid plan_challenge ({ch_err}); returning to Builder without consuming Replan quota.",
+                        failure_category="invalid_plan_challenge",
+                        last_error=ch_err,
+                    )
+                    return {
+                        "ok": False,
+                        "stage": "execute",
+                        "next_action": "challenge_rejected_retry",
+                        "task_id": tid,
+                        "outcome": outcome.__dict__,
+                        "state": state,
+                    }
+
+                # Valid plan_challenge: preserve any uncommitted work as a `pre_replan` checkpoint before Planner decides
+                pre_replan_cp = self._create_checkpoint_locked(
+                    tid,
+                    tdir,
+                    worktree_path,
+                    state,
+                    stage="pre_replan",
+                    execution_mode=exec_plan.execution_mode,
+                    summary=f"Pre-replan snapshot before Planner evaluates challenge: {normalized_ch['claim'][:100]}",
+                    verification_status="unverified",
+                    review_status="pending",
+                )
+                all_cps = load_checkpoints(tdir)
+                challenge_report = {
+                    "submitted_at": utc_now(),
+                    "plan_version": plan_version,
+                    "execution_mode": exec_plan.execution_mode,
+                    "round": repair_round,
+                    "thread_id": outcome.thread_id,
+                    "challenge": normalized_ch,
+                    "pre_replan_checkpoint_id": pre_replan_cp["checkpoint_id"] if pre_replan_cp else None,
+                    "pre_replan_commit_sha": pre_replan_cp["commit_sha"] if pre_replan_cp else get_head_commit(worktree_path),
+                    "active_checkpoints": [cp for cp in all_cps if cp.get("status") == "active"],
+                    "replan_count": int(quotas.get("replan_count", 0)),
+                    "max_replan_rounds": int(quotas.get("max_replan_rounds", 2)),
+                }
+                atomic_write_json(tdir / "PLAN_CHALLENGE.json", challenge_report)
+                state["pending_plan_challenge"] = challenge_report
+                self.store.append_execution_log(
+                    tid,
+                    f"Plan Challenge Submitted (PLAN v{plan_version})",
+                    f"- Claim: {normalized_ch['claim']}\n"
+                    f"- Evidence:\n" + "\n".join(f"  - {e}" for e in normalized_ch["evidence"]) + "\n"
+                    + (f"- Suggested adjustment: {normalized_ch['suggested_adjustment']}\n" if normalized_ch.get("suggested_adjustment") else "")
+                    + (f"- Pre-replan checkpoint: `{pre_replan_cp['checkpoint_id']}`\n" if pre_replan_cp else ""),
+                )
+                self.store.transition(
+                    tid,
+                    state,
+                    STATE_BLOCKED,
+                    event_type="plan_challenge_submitted",
+                    message=f"Builder challenged PLAN v{plan_version} with evidence; awaiting Planner verdict: {normalized_ch['claim'][:200]}",
+                    agent="Antigravity (Architect)",
+                    failure_category="plan_challenge_pending",
+                    last_error=normalized_ch["claim"][:800],
+                    details={
+                        "plan_version": plan_version,
+                        "pre_replan_checkpoint_id": challenge_report["pre_replan_checkpoint_id"],
+                        "evidence_count": len(normalized_ch["evidence"]),
+                    },
+                )
+                return {
+                    "ok": False,
+                    "stage": "execute",
+                    "next_action": "plan_challenge_review",
+                    "task_id": tid,
+                    "outcome": outcome.__dict__,
+                    "plan_challenge": challenge_report,
+                    "state": state,
+                }
+
+            # 7. Deterministic post-execution invariant guard: reject partial/no-op exits before verify
             allow_empty_diff = bool(builder_cfg.get("allow_empty_diff", False))
-            builder_delta_count = _count_builder_delta_files(
-                worktree_path,
-                state.get("diff_stats"),
-                state.get("pre_builder_file_hashes") if isinstance(state.get("pre_builder_file_hashes"), dict) else None,
+            # Measure delta relative to pre-round HEAD checkpoint (or initial prepare_head_sha during retry)
+            delta_base = (
+                str(state.get("prepare_head_sha") or meta["base_commit"])
+                if exec_plan.execution_mode == EXECUTION_MODE_RETRY
+                else pre_round_head
             )
+            round_delta = inspect_delta_changes(worktree_path, delta_base, to_ref=None, include_diff=False)
+            builder_delta_count = int(round_delta.get("files_changed_count", 0))
             inv_category, inv_reason = _check_post_execution_invariants(
                 outcome.structured_result,
                 state.get("diff_stats"),
@@ -1364,18 +1952,28 @@ class Orchestrator:
                 effective_files_changed=builder_delta_count,
             )
             if inv_category is not None and inv_reason is not None:
-                max_repairs = int(state.get("max_repair_rounds", 3))
-                if repair_round < max_repairs:
+                cur_verify_repairs = int(quotas.get("verify_repair_count", 0))
+                max_verify_repairs = int(quotas.get("max_verify_repairs", state.get("max_repair_rounds", 4)))
+                if cur_verify_repairs < max_verify_repairs:
                     next_round = repair_round + 1
                     state["repair_round"] = next_round
+                    quotas["verify_repair_count"] = cur_verify_repairs + 1
                     fb_text = _format_execution_invariant_feedback(
                         inv_category,
                         inv_reason,
                         structured_result=outcome.structured_result,
-                        target_files=list(contract_doc.get("target_files") or []),
+                        target_files=target_files,
                         repair_round=next_round,
                     )
                     atomic_write_text(tdir / "FEEDBACK.md", fb_text)
+                    if inv_category == "builder_partial" and outcome.thread_id:
+                        # Resume same session to finish partial implementation instead of rebuilding context from scratch
+                        state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                        state["next_retry_prefer_resume"] = True
+                        state["next_retry_kind"] = "partial"
+                    else:
+                        state["verify_repair_streak"] = int(state.get("verify_repair_streak", 0)) + 1
+                        state["next_execution_mode"] = EXECUTION_MODE_VERIFY_REPAIR
                     self.store.transition(
                         tid,
                         state,
@@ -1383,15 +1981,16 @@ class Orchestrator:
                         event_type="execution_invariant_failed",
                         message=(
                             f"Post-execution invariant failed ({inv_category}): {inv_reason} "
-                            f"Prepared repair round {next_round}/{max_repairs}."
+                            f"Prepared repair round {next_round}/{max_verify_repairs}."
                         ),
                         failure_category=inv_category,
                         last_error=inv_reason,
                         details={
                             "invariant": inv_category,
-                            "files_changed": state["diff_stats"]["files_changed_count"],
+                            "files_changed": builder_delta_count,
                             "repair_round": next_round,
-                            "max_repair_rounds": max_repairs,
+                            "max_repair_rounds": max_verify_repairs,
+                            "next_execution_mode": state["next_execution_mode"],
                         },
                     )
                     return {
@@ -1407,14 +2006,14 @@ class Orchestrator:
                     state,
                     STATE_BLOCKED,
                     event_type="retry_limit_exceeded",
-                    message=f"Post-execution invariant failed ({inv_category}) and max repair rounds ({max_repairs}) reached: {inv_reason}",
+                    message=f"Post-execution invariant failed ({inv_category}) and max verify repairs ({max_verify_repairs}) reached: {inv_reason}",
                     failure_category="retry_limit_exceeded",
                     last_error=inv_reason,
                     details={
                         "invariant": inv_category,
-                        "files_changed": state["diff_stats"]["files_changed_count"],
+                        "files_changed": builder_delta_count,
                         "repair_round": repair_round,
-                        "max_repair_rounds": max_repairs,
+                        "max_repair_rounds": max_verify_repairs,
                     },
                 )
                 return {
@@ -1425,19 +2024,47 @@ class Orchestrator:
                     "state": state,
                 }
 
-            # Builder completed cleanly -> move to VERIFYING
+            # 8. Builder completed cleanly -> create stage-level framework checkpoint commit before VERIFYING
+            cp_stage = _stage_for_mode(exec_plan.execution_mode)
+            cp_summary = str((outcome.structured_result or {}).get("summary") or f"Builder {exec_plan.execution_mode} round {repair_round}").strip()
+            cp_entry = self._create_checkpoint_locked(
+                tid,
+                tdir,
+                worktree_path,
+                state,
+                stage=cp_stage,
+                execution_mode=exec_plan.execution_mode,
+                summary=cp_summary,
+                verification_status="unverified",
+                review_status="pending",
+            )
+            self._sync_diff_stats(state, worktree_path, meta["base_commit"])
+
             self.store.transition(
                 tid,
                 state,
                 STATE_VERIFYING,
                 event_type="builder_completed",
-                message=f"Codex CLI finished round {repair_round} in {outcome.duration_sec}s; ready for independent verification.",
+                message=(
+                    f"Codex CLI finished {exec_plan.execution_mode} ({outcome.session_strategy}, round {repair_round}) "
+                    f"in {outcome.duration_sec}s"
+                    + (f" -> checkpoint {cp_entry['checkpoint_id']}" if cp_entry else "")
+                    + "; ready for independent verification."
+                ),
                 details={
+                    "execution_mode": exec_plan.execution_mode,
+                    "session_strategy": outcome.session_strategy,
+                    "thread_id": outcome.thread_id,
                     "duration_sec": outcome.duration_sec,
                     "files_changed": state["diff_stats"]["files_changed_count"],
+                    "checkpoint_id": cp_entry["checkpoint_id"] if cp_entry else None,
+                    "checkpoint_sha": cp_entry["commit_sha"] if cp_entry else None,
                 },
             )
-            return {"ok": True, "task_id": tid, "outcome": outcome.__dict__, "state": state}
+            res_out: dict[str, Any] = {"ok": True, "task_id": tid, "outcome": outcome.__dict__, "state": state}
+            if cp_entry:
+                res_out["checkpoint"] = cp_entry
+            return res_out
 
     def prepare_task(
         self,
@@ -1548,10 +2175,11 @@ class Orchestrator:
             # Post-Builder dependency tidy (e.g. go mod tidy when go.mod changed)
             prep_report: dict[str, Any] | None = None
             extra_allowed_files: list[str] = list(state.get("pre_prepare_allowed_files") or [])
+            worktree_path = Path(meta["worktree_path"])
             if not skip_prepare:
                 prep_report = run_dependency_prepare(
                     task_dir=tdir,
-                    worktree_path=Path(meta["worktree_path"]),
+                    worktree_path=worktree_path,
                     base_commit=meta["base_commit"],
                     config=cfg,
                     explicit_commands=prepare_commands,
@@ -1611,13 +2239,39 @@ class Orchestrator:
                             "report": None,
                             "state": state,
                         }
+                    if not is_worktree_clean(worktree_path):
+                        self._create_checkpoint_locked(
+                            tid,
+                            tdir,
+                            worktree_path,
+                            state,
+                            stage="post_tidy",
+                            execution_mode=str(state.get("execution_mode") or EXECUTION_MODE_BUILD),
+                            summary=f"Post-Builder dependency tidy ({prep_report['command_source']})",
+                            verification_status="unverified",
+                            review_status="pending",
+                        )
+
+            # If verify was invoked directly (e.g. --from-failed after timeout) with uncommitted edits, snapshot first
+            if not is_worktree_clean(worktree_path):
+                self._create_checkpoint_locked(
+                    tid,
+                    tdir,
+                    worktree_path,
+                    state,
+                    stage="pre_verify_snapshot",
+                    execution_mode=str(state.get("execution_mode") or EXECUTION_MODE_BUILD),
+                    summary="Snapshot uncommitted worktree edits before independent verification",
+                    verification_status="unverified",
+                    review_status="pending",
+                )
 
             eff_timeout = int(timeout_sec if timeout_sec is not None else cfg.get("verify_timeout_sec", 300))
             explicit_cmds = verify_commands if verify_commands is not None else (meta.get("explicit_verify_commands") or None)
 
             report = run_independent_verification(
                 task_dir=tdir,
-                worktree_path=Path(meta["worktree_path"]),
+                worktree_path=worktree_path,
                 base_commit=meta["base_commit"],
                 config=cfg,
                 explicit_commands=explicit_cmds,
@@ -1671,6 +2325,18 @@ class Orchestrator:
                 "failure_reasons": report["failure_reasons"],
             }
 
+            # Update latest active checkpoint verification status without rewriting Git commits
+            update_checkpoint_verification(
+                tdir,
+                verification_status="passed" if report["passed"] else "failed",
+                summary={
+                    "commands_passed": report["commands_passed"],
+                    "commands_total": report["commands_total"],
+                    "passed": report["passed"],
+                },
+            )
+            state["checkpoints_summary"] = summarize_checkpoints(load_checkpoints(tdir))
+
             if skipped_total is None:
                 skip_log_part = f" | Skipped tests: `unobservable` ({skip_detection})"
             elif skipped_total > 0:
@@ -1691,6 +2357,7 @@ class Orchestrator:
             )
 
             if report["passed"]:
+                state["verify_repair_streak"] = 0
                 if skipped_total is None:
                     skip_note = ", skips unobservable"
                 elif skipped_total > 0:
@@ -1715,25 +2382,53 @@ class Orchestrator:
                 )
                 return {"ok": True, "next_action": "review_required", "task_id": tid, "report": report, "state": state}
 
-            # Verification failed -> determine repair vs retry limit blocked
+            # Verification failed -> deterministic Verification Repair routing (no model involved in feedback)
+            quotas = state.setdefault(
+                "quotas",
+                {
+                    "verify_repair_count": 0,
+                    "max_verify_repairs": int(state.get("max_repair_rounds", 4)),
+                    "review_repair_count": 0,
+                    "max_review_repairs": int(state.get("max_repair_rounds", 3)),
+                    "replan_count": 0,
+                    "max_replan_rounds": 2,
+                    "retry_count": 0,
+                    "max_env_retries": int(state.get("max_env_retries", 1)),
+                },
+            )
+            cur_verify = int(quotas.get("verify_repair_count", 0))
+            max_verify = int(quotas.get("max_verify_repairs", state.get("max_repair_rounds", 4)))
             repair_round = int(state.get("repair_round", 0))
-            max_repairs = int(state.get("max_repair_rounds", 3))
             err_summary = "; ".join(report["failure_reasons"])[:800] or "Independent verification failed."
 
-            if repair_round < max_repairs:
+            if cur_verify < max_verify:
                 next_round = repair_round + 1
+                next_verify = cur_verify + 1
+                next_streak = int(state.get("verify_repair_streak", 0)) + 1
                 state["repair_round"] = next_round
-                fb_text = _format_verification_feedback(report, next_round)
+                quotas["verify_repair_count"] = next_verify
+                state["verify_repair_streak"] = next_streak
+                state["next_execution_mode"] = EXECUTION_MODE_VERIFY_REPAIR
+                fb_text = _format_verification_feedback(report, next_verify)
                 atomic_write_text(tdir / "FEEDBACK.md", fb_text)
                 self.store.transition(
                     tid,
                     state,
                     STATE_REVISING,
                     event_type="verification_failed",
-                    message=f"Verification failed ({err_summary}). Prepared repair round {next_round}/{max_repairs}.",
+                    message=(
+                        f"Verification failed ({err_summary}). Prepared verification repair "
+                        f"{next_verify}/{max_verify} (streak={next_streak})."
+                    ),
                     failure_category="test_failure",
                     last_error=err_summary,
-                    details={"repair_round": next_round, "max_repair_rounds": max_repairs},
+                    details={
+                        "repair_round": next_round,
+                        "verify_repair_count": next_verify,
+                        "max_verify_repairs": max_verify,
+                        "verify_repair_streak": next_streak,
+                        "next_execution_mode": EXECUTION_MODE_VERIFY_REPAIR,
+                    },
                 )
                 return {
                     "ok": False,
@@ -1743,16 +2438,20 @@ class Orchestrator:
                     "state": state,
                 }
 
-            # Retry cap reached -> BLOCKED
+            # Verification repair quota exhausted -> BLOCKED
             self.store.transition(
                 tid,
                 state,
                 STATE_BLOCKED,
                 event_type="retry_limit_exceeded",
-                message=f"Verification failed and max repair rounds ({max_repairs}) reached: {err_summary}",
+                message=f"Verification failed and max verify repairs ({max_verify}) reached: {err_summary}",
                 failure_category="retry_limit_exceeded",
                 last_error=err_summary,
-                details={"repair_round": repair_round, "max_repair_rounds": max_repairs},
+                details={
+                    "repair_round": repair_round,
+                    "verify_repair_count": cur_verify,
+                    "max_verify_repairs": max_verify,
+                },
             )
             return {
                 "ok": False,
@@ -1776,7 +2475,7 @@ class Orchestrator:
         skip_prepare: bool = False,
         verify_timeout_sec: int | None = None,
     ) -> dict[str, Any]:
-        """Run one deterministic Pre-Prepare -> Execute -> Post-Tidy -> Verify cycle."""
+        """Run one deterministic Pre-Prepare -> Execute -> Checkpoint -> Post-Tidy -> Verify cycle."""
         parsed_verify_env = parse_env_assignments(verify_env)
         exec_res = self.execute_round(
             task_id,
@@ -1807,6 +2506,8 @@ class Orchestrator:
                 out["preflight"] = exec_res["preflight"]
             if "environment_report" in exec_res:
                 out["environment_report"] = exec_res["environment_report"]
+            if "plan_challenge" in exec_res:
+                out["plan_challenge"] = exec_res["plan_challenge"]
             return out
 
         ver_res = self.verify_task(
@@ -1838,7 +2539,7 @@ class Orchestrator:
         evidence: list[str] | None = None,
         reviewer_model: str | None = None,
     ) -> dict[str, Any]:
-        """Record Antigravity's semantic Code Review verdict and drive Completed/Revising/Blocked."""
+        """Record Antigravity's semantic Code Review verdict and drive Completed (clean worktree) / Revising / Blocked."""
         tid = self.resolve_task_id(task_id)
         tdir = self.store.task_dir(tid)
         verdict_norm = verdict.strip().lower()
@@ -1846,7 +2547,9 @@ class Orchestrator:
             raise ValueError("verdict must be one of: approve, request_changes, block")
 
         with self.store.acquire_write_lock(tid):
+            meta = self.store.load_task_meta(tid)
             state = self.store.load_state(tid)
+            worktree_path = Path(meta["worktree_path"])
             if state["status"] != STATE_REVIEWING:
                 raise RuntimeError(
                     f"Cannot record review while task is in state '{state['status']}' (expected '{STATE_REVIEWING}')."
@@ -1859,7 +2562,19 @@ class Orchestrator:
                 else "Antigravity (session model)"
             )
             repair_round = int(state.get("repair_round", 0))
-            max_repairs = int(state.get("max_repair_rounds", 3))
+            quotas = state.setdefault(
+                "quotas",
+                {
+                    "verify_repair_count": 0,
+                    "max_verify_repairs": int(state.get("max_repair_rounds", 4)),
+                    "review_repair_count": 0,
+                    "max_review_repairs": int(state.get("max_repair_rounds", 3)),
+                    "replan_count": 0,
+                    "max_replan_rounds": 2,
+                    "retry_count": 0,
+                    "max_env_retries": int(state.get("max_env_retries", 1)),
+                },
+            )
             ack_list = [w.strip() for w in (acknowledged_warnings or []) if w.strip()]
             evidence_list = [e.strip() for e in (evidence or []) if e.strip()]
 
@@ -1922,7 +2637,49 @@ class Orchestrator:
             )
 
             if verdict_norm == "approve":
-                approve_details: dict[str, Any] = {"verdict": "approve", "round": repair_round}
+                # Guarantee clean worktree on completion (no manual delivery commit gate needed)
+                if not is_worktree_clean(worktree_path):
+                    self._create_checkpoint_locked(
+                        tid,
+                        tdir,
+                        worktree_path,
+                        state,
+                        stage="final_clean",
+                        execution_mode=str(state.get("execution_mode") or EXECUTION_MODE_BUILD),
+                        summary=f"Finalize clean worktree on review approval: {review_entry['summary'][:120]}",
+                        verification_status="passed",
+                        review_status="approved",
+                    )
+                else:
+                    update_checkpoint_review(
+                        tdir,
+                        review_status="approved",
+                        review_summary=review_entry["summary"],
+                    )
+
+                all_cps = load_checkpoints(tdir)
+                cp_summary = summarize_checkpoints(all_cps)
+                state["checkpoints_summary"] = cp_summary
+                final_head = get_head_commit(worktree_path)
+                wt_clean = is_worktree_clean(worktree_path)
+                state["delivery"] = {
+                    "committed": True,
+                    "completed": True,
+                    "commit": final_head,
+                    "final_commit": final_head,
+                    "branch": meta["branch"],
+                    "clean": wt_clean,
+                    "checkpoints_count": cp_summary["active_count"],
+                    "completed_at": utc_now(),
+                }
+                approve_details: dict[str, Any] = {
+                    "verdict": "approve",
+                    "round": repair_round,
+                    "final_commit": final_head,
+                    "branch": meta["branch"],
+                    "worktree_clean": wt_clean,
+                    "checkpoints_count": cp_summary["active_count"],
+                }
                 if ack_list:
                     approve_details["acknowledged_warnings"] = ack_list
                 if evidence_list:
@@ -1932,12 +2689,31 @@ class Orchestrator:
                     state,
                     STATE_COMPLETED,
                     event_type="review_approved",
-                    message=f"Code Review approved: {review_entry['summary']}",
+                    message=(
+                        f"Code Review approved ({review_entry['summary']}); isolated worktree branch "
+                        f"{meta['branch']} @ {final_head[:12]} is clean and complete."
+                    ),
                     details=approve_details,
                 )
-                return {"ok": True, "next_action": "ready_to_deliver", "task_id": tid, "review": review_entry, "state": state}
+                return {
+                    "ok": True,
+                    "next_action": "completed",
+                    "task_id": tid,
+                    "review": review_entry,
+                    "branch": meta["branch"],
+                    "final_commit": final_head,
+                    "worktree_clean": wt_clean,
+                    "checkpoints_summary": cp_summary,
+                    "state": state,
+                }
 
             if verdict_norm == "block":
+                update_checkpoint_review(
+                    tdir,
+                    review_status="changes_requested",
+                    review_summary=review_entry["summary"],
+                )
+                state["checkpoints_summary"] = summarize_checkpoints(load_checkpoints(tdir))
                 self.store.transition(
                     tid,
                     state,
@@ -1950,7 +2726,14 @@ class Orchestrator:
                 )
                 return {"ok": False, "next_action": "blocked", "task_id": tid, "review": review_entry, "state": state}
 
-            # request_changes
+            # request_changes -> fresh-session Review Repair with slim contract & targeted feedback
+            update_checkpoint_review(
+                tdir,
+                review_status="changes_requested",
+                review_summary=review_entry["summary"],
+            )
+            state["checkpoints_summary"] = summarize_checkpoints(load_checkpoints(tdir))
+
             fb_parts = [f"# Antigravity Code Review Feedback (Round {repair_round})", "", review_entry["summary"], ""]
             if review_entry["issues"]:
                 fb_parts.append("## Required Fixes")
@@ -1961,19 +2744,37 @@ class Orchestrator:
                 fb_parts.append(review_entry["feedback"])
                 fb_parts.append("")
             atomic_write_text(tdir / "FEEDBACK.md", "\n".join(fb_parts))
+            atomic_write_json(tdir / "REVIEW_FEEDBACK.json", review_entry)
 
-            if repair_round < max_repairs:
+            cur_review_repairs = int(quotas.get("review_repair_count", 0))
+            max_review_repairs = int(quotas.get("max_review_repairs", state.get("max_repair_rounds", 3)))
+
+            if cur_review_repairs < max_review_repairs:
                 next_round = repair_round + 1
+                next_rev_rep = cur_review_repairs + 1
                 state["repair_round"] = next_round
+                quotas["review_repair_count"] = next_rev_rep
+                state["verify_repair_streak"] = 0
+                # Fresh session for Review Repair: clear active_session so Builder never inherits prior trajectory
+                state["active_session"] = None
+                state["next_execution_mode"] = EXECUTION_MODE_REVIEW_REPAIR
                 self.store.transition(
                     tid,
                     state,
                     STATE_REVISING,
                     event_type="review_changes_requested",
-                    message=f"Review requested changes ({review_entry['summary']}). Starting repair round {next_round}/{max_repairs}.",
+                    message=(
+                        f"Review requested changes ({review_entry['summary']}). "
+                        f"Prepared Review Repair {next_rev_rep}/{max_review_repairs} (new session, slim context)."
+                    ),
                     failure_category="review_failure",
                     last_error=review_entry["summary"],
-                    details={"repair_round": next_round, "max_repair_rounds": max_repairs},
+                    details={
+                        "repair_round": next_round,
+                        "review_repair_count": next_rev_rep,
+                        "max_review_repairs": max_review_repairs,
+                        "next_execution_mode": EXECUTION_MODE_REVIEW_REPAIR,
+                    },
                 )
                 return {"ok": False, "next_action": "repair_available", "task_id": tid, "review": review_entry, "state": state}
 
@@ -1982,12 +2783,342 @@ class Orchestrator:
                 state,
                 STATE_BLOCKED,
                 event_type="retry_limit_exceeded",
-                message=f"Review requested changes, but max repair rounds ({max_repairs}) reached: {review_entry['summary']}",
+                message=f"Review requested changes, but max review repairs ({max_review_repairs}) reached: {review_entry['summary']}",
                 failure_category="retry_limit_exceeded",
                 last_error=review_entry["summary"],
-                details={"repair_round": repair_round, "max_repair_rounds": max_repairs},
+                details={
+                    "repair_round": repair_round,
+                    "review_repair_count": cur_review_repairs,
+                    "max_review_repairs": max_review_repairs,
+                },
             )
             return {"ok": False, "next_action": "blocked_retry_limit", "task_id": tid, "review": review_entry, "state": state}
+
+    def list_checkpoints(self, task_id: str | None = None) -> dict[str, Any]:
+        """Read-only inspection of checkpoint ledger and versioned PLAN history."""
+        tid = self.resolve_task_id(task_id)
+        tdir = self.store.task_dir(tid)
+        meta = self.store.load_task_meta(tid)
+        checkpoints = load_checkpoints(tdir)
+        wt = Path(meta["worktree_path"])
+        return {
+            "task_id": tid,
+            "branch": meta["branch"],
+            "base_commit": meta["base_commit"],
+            "current_head": get_head_commit(wt) if wt.is_dir() else None,
+            "worktree_clean": is_worktree_clean(wt) if wt.is_dir() else None,
+            "summary": summarize_checkpoints(checkpoints),
+            "checkpoints": checkpoints,
+            "plan_versions": list_plan_versions(tdir),
+        }
+
+    def rollback_task(
+        self,
+        task_id: str | None,
+        *,
+        target_ref: str,
+        reason: str = "Controlled rollback requested by upper layer",
+    ) -> dict[str, Any]:
+        """Deterministically roll back the isolated worktree to a checkpoint/commit chosen by the upper layer."""
+        tid = self.resolve_task_id(task_id)
+        tdir = self.store.task_dir(tid)
+        with self.store.acquire_write_lock(tid):
+            meta = self.store.load_task_meta(tid)
+            state = self.store.load_state(tid)
+            wt = Path(meta["worktree_path"])
+
+            target_sha, target_cp_id = resolve_checkpoint_ref(tdir, meta["base_commit"], target_ref)
+            rb_res = rollback_worktree_to_commit(wt, target_sha)
+            rolled_back_ids = mark_checkpoints_rolled_back(
+                tdir,
+                target_sha=rb_res["current_head"],
+                target_checkpoint_id=target_cp_id,
+                reason=reason,
+            )
+            all_cps = load_checkpoints(tdir)
+            state["checkpoints_summary"] = summarize_checkpoints(all_cps)
+            state["active_session"] = None
+            state["verify_repair_streak"] = 0
+            self._sync_diff_stats(state, wt, meta["base_commit"])
+            self.store.save_state(tid, state)
+
+            self.store.append_event(
+                tid,
+                phase=state.get("current_phase") or "plan",
+                agent="Orchestrator (Rollback)",
+                event_type="checkpoint_rollback",
+                message=(
+                    f"Rolled back worktree {str(rb_res['previous_head'])[:10]} -> "
+                    f"{str(rb_res['current_head'])[:10]}"
+                    + (f" ({target_cp_id})" if target_cp_id else "")
+                    + f"; invalidated {len(rolled_back_ids)} checkpoint(s): {reason[:200]}"
+                ),
+                details={
+                    "target_ref": target_ref,
+                    "target_checkpoint_id": target_cp_id,
+                    "previous_head": rb_res["previous_head"],
+                    "current_head": rb_res["current_head"],
+                    "rolled_back_checkpoints": rolled_back_ids,
+                    "clean": rb_res["clean"],
+                    "reason": reason,
+                },
+            )
+            self.store.append_execution_log(
+                tid,
+                "Controlled Checkpoint Rollback",
+                f"- Target: `{target_ref}` -> `{rb_res['current_head']}`"
+                + (f" (`{target_cp_id}`)" if target_cp_id else "")
+                + "\n"
+                f"- Previous HEAD: `{rb_res['previous_head']}` | Clean: `{rb_res['clean']}`\n"
+                f"- Invalidated checkpoints: {', '.join(f'`{c}`' for c in rolled_back_ids) or '(none)'}\n"
+                f"- Reason: {reason}\n",
+            )
+            return {
+                "ok": True,
+                "task_id": tid,
+                "target_ref": target_ref,
+                "target_checkpoint_id": target_cp_id,
+                "previous_head": rb_res["previous_head"],
+                "current_head": rb_res["current_head"],
+                "clean": rb_res["clean"],
+                "rolled_back_checkpoints": rolled_back_ids,
+                "state": state,
+            }
+
+    def resolve_plan_challenge(
+        self,
+        task_id: str | None,
+        *,
+        decision: str,
+        reason: str = "",
+        plan_text: str | None = None,
+        rollback_to: str | None = None,
+        verify_commands: list[str] | None = None,
+        verify_env: list[str] | dict[str, str] | None = None,
+        prepare_commands: list[str] | None = None,
+        target_files: list[str] | None = None,
+        fresh_session: bool = False,
+    ) -> dict[str, Any]:
+        """Record Planner's verdict on a Builder plan challenge (accept -> optional rollback + new PLAN vN+1; reject -> continue)."""
+        tid = self.resolve_task_id(task_id)
+        tdir = self.store.task_dir(tid)
+        dec = decision.strip().lower()
+        if dec not in {"accept", "reject"}:
+            raise ValueError("decision must be 'accept' or 'reject'.")
+
+        with self.store.acquire_write_lock(tid):
+            meta = self.store.load_task_meta(tid)
+            state = self.store.load_state(tid)
+            wt = Path(meta["worktree_path"])
+            quotas = state.setdefault(
+                "quotas",
+                {
+                    "verify_repair_count": 0,
+                    "max_verify_repairs": int(state.get("max_repair_rounds", 4)),
+                    "review_repair_count": 0,
+                    "max_review_repairs": int(state.get("max_repair_rounds", 3)),
+                    "replan_count": 0,
+                    "max_replan_rounds": 2,
+                    "retry_count": 0,
+                    "max_env_retries": int(state.get("max_env_retries", 1)),
+                },
+            )
+            pending = state.get("pending_plan_challenge")
+
+            if dec == "reject":
+                if not reason.strip():
+                    raise ValueError("Rejecting a plan challenge requires a non-empty --reason explaining the clarification.")
+                state["pending_plan_challenge"] = None
+                state["rebuttal_note"] = reason.strip()
+                fb_rebuttal = (
+                    "# Planner Verdict: Plan Challenge Rejected\n\n"
+                    f"Your challenge against PLAN v{state.get('plan_version', 1)} was reviewed and rejected.\n\n"
+                    f"## Planner Clarification\n{reason.strip()}\n\n"
+                    "## Required Action\n"
+                    "- Continue implementing the locked PLAN strictly within the sandbox and target files.\n"
+                    "- Do NOT re-submit the same challenge.\n"
+                )
+                atomic_write_text(tdir / "FEEDBACK.md", fb_rebuttal)
+                has_sess = bool(isinstance(state.get("active_session"), dict) and state["active_session"].get("thread_id"))
+                if fresh_session or not has_sess:
+                    state["active_session"] = None
+                    state["next_execution_mode"] = EXECUTION_MODE_BUILD
+                    state["next_retry_prefer_resume"] = False
+                else:
+                    state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                    state["next_retry_prefer_resume"] = True
+                    state["next_retry_kind"] = "challenge_rebuttal"
+
+                self.store.append_execution_log(
+                    tid,
+                    "Plan Challenge Rejected by Planner",
+                    f"- Reason / Clarification: {reason.strip()}\n"
+                    f"- Replan quota unchanged: `{quotas.get('replan_count', 0)}/{quotas.get('max_replan_rounds', 2)}`\n",
+                )
+                self.store.transition(
+                    tid,
+                    state,
+                    STATE_REVISING,
+                    event_type="plan_challenge_rejected",
+                    message=f"Planner rejected plan challenge (Replan quota preserved): {reason.strip()[:240]}",
+                    agent="Antigravity (Architect)",
+                    details={"decision": "reject", "fresh_session": fresh_session},
+                )
+                return {
+                    "ok": True,
+                    "decision": "reject",
+                    "next_action": "ready_to_execute",
+                    "task_id": tid,
+                    "state": state,
+                }
+
+            # dec == "accept"
+            if not plan_text or not plan_text.strip():
+                raise ValueError("Accepting a plan challenge requires updated PLAN markdown text (--plan-file or --plan-text).")
+            cur_replans = int(quotas.get("replan_count", 0))
+            max_replans = int(quotas.get("max_replan_rounds", 2))
+            if cur_replans >= max_replans:
+                self.store.transition(
+                    tid,
+                    state,
+                    STATE_BLOCKED,
+                    event_type="replan_limit_exceeded",
+                    message=f"Cannot accept Replan: max replan rounds ({max_replans}) already reached.",
+                    failure_category="replan_limit_exceeded",
+                    last_error=f"Max replan rounds ({max_replans}) reached.",
+                    details={"replan_count": cur_replans, "max_replan_rounds": max_replans},
+                )
+                return {
+                    "ok": False,
+                    "decision": "accept",
+                    "next_action": "blocked_replan_limit",
+                    "task_id": tid,
+                    "state": state,
+                }
+
+            rollback_info: dict[str, Any] | None = None
+            rollback_note: str | None = None
+            retained_cp_id: str | None = None
+            if rollback_to and rollback_to.strip():
+                target_sha, target_cp_id = resolve_checkpoint_ref(tdir, meta["base_commit"], rollback_to)
+                rb_res = rollback_worktree_to_commit(wt, target_sha)
+                rolled_back_ids = mark_checkpoints_rolled_back(
+                    tdir,
+                    target_sha=rb_res["current_head"],
+                    target_checkpoint_id=target_cp_id,
+                    reason=reason or "Controlled rollback during approved Replan",
+                )
+                retained_cp_id = target_cp_id
+                rollback_info = {
+                    "target_ref": rollback_to,
+                    "target_checkpoint_id": target_cp_id,
+                    "previous_head": rb_res["previous_head"],
+                    "current_head": rb_res["current_head"],
+                    "rolled_back_checkpoints": rolled_back_ids,
+                }
+                rollback_note = (
+                    f"Rolled back to `{rollback_to}` (`{rb_res['current_head'][:10]}`); "
+                    f"invalidated {len(rolled_back_ids)} checkpoint(s)."
+                )
+            else:
+                latest_cp = get_latest_active_checkpoint(load_checkpoints(tdir))
+                retained_cp_id = latest_cp["checkpoint_id"] if latest_cp else None
+
+            parsed_verify_env = parse_env_assignments(verify_env)
+            if parsed_verify_env:
+                merged_env = dict(meta.get("explicit_verify_env") or {})
+                merged_env.update(parsed_verify_env)
+                meta["explicit_verify_env"] = merged_env
+                atomic_write_json(tdir / "task.json", meta)
+
+            effective_verify = verify_commands if verify_commands is not None else (meta.get("explicit_verify_commands") or None)
+            effective_prepare = prepare_commands if prepare_commands is not None else (meta.get("explicit_prepare_commands") or None)
+            eff_reason = reason.strip() or (
+                str((pending or {}).get("challenge", {}).get("claim") or "Approved Architect Replan")
+            )
+            contract = save_immutable_contract(
+                tdir,
+                plan_text,
+                explicit_verify_commands=effective_verify,
+                explicit_prepare_commands=effective_prepare,
+                explicit_target_files=target_files,
+                allow_replan=True,
+                replan_reason=eff_reason,
+                retained_checkpoint_id=retained_cp_id,
+            )
+            plan_ver = int(contract["plan_version"])
+            all_cps = load_checkpoints(tdir)
+            wt_diff = self._sync_diff_stats(state, wt, meta["base_commit"])
+            retained_summary = _format_retained_work_summary(all_cps, wt_diff, rollback_note=rollback_note)
+            atomic_write_text(tdir / "RETAINED_WORK.md", retained_summary + "\n")
+
+            quotas["replan_count"] = cur_replans + 1
+            state["plan_version"] = plan_ver
+            state["contract_sha256"] = contract["plan_sha256"]
+            state["acceptance_criteria"] = contract["acceptance_criteria"]
+            state["out_of_scope"] = contract.get("out_of_scope") or []
+            state["environment_requirements"] = contract.get("environment_requirements") or []
+            state["env_prepared"] = False
+            state["pending_plan_challenge"] = None
+            state["replan_reason"] = eff_reason
+            state["retained_work_summary"] = retained_summary
+            state["checkpoints_summary"] = summarize_checkpoints(all_cps)
+            state["active_session"] = None
+            state["verify_repair_streak"] = 0
+            state["next_execution_mode"] = EXECUTION_MODE_REPLAN
+            state["next_retry_prefer_resume"] = False
+            state["next_retry_kind"] = None
+
+            cfg = load_config(repo_path=Path(meta["repo_path"]), home_dir=self.home_dir)
+            hints = read_local_codex_hints()
+            promotion = promote_policy_for_plan_scope(
+                state["model_policy"],
+                cfg,
+                contract,
+                cached_models=hints.get("cached_models") or None,
+            )
+
+            self.store.append_execution_log(
+                tid,
+                f"Replan Approved — Locked PLAN v{plan_ver}",
+                f"- Replan round: `{quotas['replan_count']}/{max_replans}`\n"
+                f"- Reason: {eff_reason}\n"
+                f"- SHA-256: `{contract['plan_sha256']}`\n"
+                + (f"- Rollback: {rollback_note}\n" if rollback_note else "- Rollback: none (existing checkpoints retained)\n")
+                + f"- Retained work:\n{retained_summary}\n",
+            )
+            self.store.transition(
+                tid,
+                state,
+                STATE_PLANNED,
+                event_type="replan_approved",
+                message=(
+                    f"Planner approved Replan {quotas['replan_count']}/{max_replans}: locked PLAN v{plan_ver} "
+                    f"(next mode=replan, fresh session)."
+                ),
+                agent="Antigravity (Architect)",
+                details={
+                    "plan_version": plan_ver,
+                    "plan_sha256": contract["plan_sha256"],
+                    "replan_count": quotas["replan_count"],
+                    "max_replan_rounds": max_replans,
+                    "rollback": rollback_info,
+                    "retained_checkpoint_id": retained_cp_id,
+                },
+            )
+            res: dict[str, Any] = {
+                "ok": True,
+                "decision": "accept",
+                "next_action": "ready_to_execute",
+                "task_id": tid,
+                "contract": contract,
+                "rollback": rollback_info,
+                "retained_work_summary": retained_summary,
+                "state": state,
+            }
+            if promotion.get("promoted"):
+                res["plan_scope_promotion"] = promotion
+            return res
 
     def cancel_task(self, task_id: str | None, reason: str = "Cancelled by user") -> dict[str, Any]:
         """Gracefully cancel an active or paused task without destructive git cleanup."""
@@ -2051,6 +3182,11 @@ class Orchestrator:
                 alive = bool(run_pid_info and _pid_alive(int(run_pid_info.get("pid") or 0)))
                 if not alive:
                     self.store.clear_run_pid(tid)
+                    has_sess = bool(isinstance(state.get("active_session"), dict) and state["active_session"].get("thread_id"))
+                    if has_sess:
+                        state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                        state["next_retry_prefer_resume"] = True
+                        state["next_retry_kind"] = "transient"
                     self.store.transition(
                         tid,
                         state,
@@ -2070,62 +3206,48 @@ class Orchestrator:
         confirm_commit: bool = False,
         commit_message: str | None = None,
     ) -> dict[str, Any]:
-        """Inspect delivery readiness and optionally commit inside the worktree ONLY when explicitly confirmed."""
+        """Read-only completion & isolated branch summary (manual delivery confirmation gate has been removed)."""
+        del confirm_commit, commit_message  # Manual confirmation commit gate removed; framework manages commits directly
         tid = self.resolve_task_id(task_id)
+        tdir = self.store.task_dir(tid)
         meta = self.store.load_task_meta(tid)
         state = self.store.load_state(tid)
         wt = Path(meta["worktree_path"])
         diff_info = inspect_worktree_changes(wt, meta["base_commit"], include_diff=False)
+        checkpoints = load_checkpoints(tdir)
+        cp_summary = summarize_checkpoints(checkpoints)
+        head_sha = get_head_commit(wt)
+        wt_clean = is_worktree_clean(wt)
+        is_done = state["status"] == STATE_COMPLETED
 
-        if not confirm_commit:
-            return {
-                "task_id": tid,
-                "status": state["status"],
-                "committed": False,
-                "requires_confirmation": True,
-                "repo_path": meta["repo_path"],
-                "worktree_path": meta["worktree_path"],
-                "branch": meta["branch"],
-                "base_branch": meta["base_branch"],
-                "diff_stats": {
-                    "files_changed_count": diff_info["files_changed_count"],
-                    "total_insertions": diff_info["total_insertions"],
-                    "total_deletions": diff_info["total_deletions"],
-                    "files": diff_info["files"],
-                },
-                "note": "No commit, push, or merge was performed. Pass --confirm-commit after explicit user confirmation.",
-            }
-
-        if state["status"] != STATE_COMPLETED:
-            raise RuntimeError(
-                f"Refusing to commit task in state '{state['status']}'. Complete verification and review first."
-            )
-
-        with self.store.acquire_write_lock(tid):
-            msg = (commit_message or f"codex-dev: {meta['name']}").strip()
-            commit_res = commit_worktree_changes(wt, msg)
-            state["delivery"] = {
-                "committed": commit_res["committed"],
-                "commit": commit_res.get("commit"),
-                "branch": meta["branch"],
-                "commit_message": msg,
-                "committed_at": utc_now(),
-            }
-            self.store.save_state(tid, state)
-            self.store.append_event(
-                tid,
-                phase="deliver",
-                agent="Antigravity (Delivered)",
-                event_type="task_committed",
-                message=f"Committed worktree changes on branch {meta['branch']} ({commit_res.get('commit', '')[:12]}) after human confirmation.",
-                details=commit_res,
-            )
-            self.store.append_execution_log(
-                tid,
-                "Delivered (Human-Confirmed Commit)",
-                f"- Branch: `{meta['branch']}`\n- Commit: `{commit_res.get('commit')}`\n- Message: `{msg}`\n",
-            )
-            return {"task_id": tid, **commit_res, "worktree_path": meta["worktree_path"], "state": state}
+        return {
+            "task_id": tid,
+            "status": state["status"],
+            "completed": is_done,
+            "committed": is_done and wt_clean,
+            "requires_confirmation": False,
+            "repo_path": meta["repo_path"],
+            "worktree_path": meta["worktree_path"],
+            "branch": meta["branch"],
+            "base_branch": meta["base_branch"],
+            "base_commit": meta["base_commit"],
+            "commit": head_sha,
+            "final_commit": head_sha if is_done else None,
+            "worktree_clean": wt_clean,
+            "checkpoints_summary": cp_summary,
+            "diff_stats": {
+                "files_changed_count": diff_info["files_changed_count"],
+                "total_insertions": diff_info["total_insertions"],
+                "total_deletions": diff_info["total_deletions"],
+                "files": diff_info["files"],
+            },
+            "note": (
+                "Task is complete on the isolated worktree branch with a clean working tree. "
+                "No push or merge to main was performed."
+                if is_done
+                else f"Task is currently in state '{state['status']}' (manual delivery confirmation gate is disabled)."
+            ),
+        }
 
     def get_status(self, task_id: str | None = None, *, events_limit: int = 50) -> dict[str, Any]:
         """Read-only full status snapshot for CLI and Monitor inspection."""
@@ -2138,7 +3260,10 @@ class Orchestrator:
         result = read_json(tdir / "RESULT.json")
         environment_report = read_json(tdir / "ENVIRONMENT_REPORT.json")
         preflight_report = read_json(tdir / "PREFLIGHT_REPORT.json")
+        plan_challenge = read_json(tdir / "PLAN_CHALLENGE.json")
         reviews = read_json(tdir / "reviews.json", default=[])
+        checkpoints = load_checkpoints(tdir)
+        plan_versions = list_plan_versions(tdir)
         return {
             "task": meta,
             "state": state,
@@ -2147,16 +3272,29 @@ class Orchestrator:
             "result": result,
             "environment_report": environment_report,
             "preflight_report": preflight_report,
+            "plan_challenge": plan_challenge,
             "reviews": reviews,
+            "checkpoints": checkpoints,
+            "plan_versions": plan_versions,
         }
 
-    def get_diff(self, task_id: str | None = None, *, include_diff: bool = True) -> dict[str, Any]:
-        """Read-only diff inspection inside task worktree (summary-only when include_diff=False)."""
+    def get_diff(
+        self,
+        task_id: str | None = None,
+        *,
+        include_diff: bool = True,
+        from_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only diff inspection inside task worktree (cumulative vs base_commit, or delta vs from_ref)."""
         tid = self.resolve_task_id(task_id)
+        tdir = self.store.task_dir(tid)
         meta = self.store.load_task_meta(tid)
+        base_ref = meta["base_commit"]
+        if from_ref and from_ref.strip():
+            base_ref, _ = resolve_checkpoint_ref(tdir, meta["base_commit"], from_ref)
         return inspect_worktree_changes(
             Path(meta["worktree_path"]),
-            meta["base_commit"],
+            base_ref,
             include_diff=include_diff,
         )
 

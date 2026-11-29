@@ -62,7 +62,10 @@ def build_parser() -> argparse.ArgumentParser:
     ip.add_argument("--reasoning-effort", default=None, help="Codex reasoning effort override (low/medium/high/xhigh; max/ultra disabled).")
     ip.add_argument("--lock-effort", action="store_true", default=None, help="Lock reasoning effort across all repair rounds.")
     ip.add_argument("--no-lock-effort", dest="lock_effort", action="store_false", help="Allow automatic reasoning effort escalation.")
-    ip.add_argument("--max-repair-rounds", type=int, default=None, help="Maximum automatic repair rounds (default: 3).")
+    ip.add_argument("--max-repair-rounds", type=int, default=None, help="Legacy override for max repair rounds.")
+    ip.add_argument("--max-verify-repairs", type=int, default=None, help="Maximum Verification Repair rounds (default: 4).")
+    ip.add_argument("--max-review-repairs", type=int, default=None, help="Maximum Review Repair rounds (default: 3).")
+    ip.add_argument("--max-replan-rounds", type=int, default=None, help="Maximum approved Replan rounds (default: 2).")
     ip.add_argument("--verify-cmd", action="append", default=None, help="Explicit independent verification command (repeatable).")
     ip.add_argument("--verify-env", action="append", default=None, help="Task-level verification env override KEY=VALUE (repeatable).")
     ip.add_argument("--prepare-cmd", action="append", default=None, help="Explicit non-sandbox dependency preparation command (repeatable).")
@@ -153,9 +156,34 @@ def build_parser() -> argparse.ArgumentParser:
     lp.add_argument("--limit", type=int, default=20, help="Max tasks to return.")
 
     # diff
-    dp = sub.add_parser("diff", help="Inspect full worktree diff and untracked files.")
+    dp = sub.add_parser("diff", help="Inspect full worktree diff and untracked files (or delta from a checkpoint).")
     dp.add_argument("--task-id", default=None, help="Task ID (defaults to active task).")
     dp.add_argument("--summary-only", action="store_true", help="Omit full_diff body.")
+    dp.add_argument("--from-ref", default=None, help="Optional checkpoint ID ('cp-001'), commit SHA, or 'base' for delta diff.")
+
+    # checkpoints
+    chkp = sub.add_parser("checkpoints", help="Inspect framework-managed checkpoint ledger and versioned PLAN history.")
+    chkp.add_argument("--task-id", default=None, help="Task ID (defaults to active task).")
+
+    # rollback
+    rbp = sub.add_parser("rollback", help="Deterministically roll back isolated worktree to a target checkpoint/commit.")
+    rbp.add_argument("--task-id", default=None, help="Task ID (defaults to active task).")
+    rbp.add_argument("--to", required=True, help="Target checkpoint ID ('cp-001'), commit SHA, or 'base'.")
+    rbp.add_argument("--reason", default="Controlled rollback requested by upper layer", help="Reason for rollback.")
+
+    # replan
+    rpp = sub.add_parser("replan", help="Record Planner verdict on a Builder plan challenge (accept or reject).")
+    rpp.add_argument("--task-id", default=None, help="Task ID (defaults to active task).")
+    rpp.add_argument("--decision", required=True, choices=["accept", "reject"], help="Planner verdict on the challenge.")
+    rpp.add_argument("--reason", default="", help="Clarification (for reject) or replan rationale (for accept).")
+    rpp.add_argument("--plan-file", default=None, help="Updated PLAN.md file path (or '-' for stdin) when --decision accept.")
+    rpp.add_argument("--plan-text", default=None, help="Inline updated PLAN.md markdown text when --decision accept.")
+    rpp.add_argument("--rollback-to", default=None, help="Optional checkpoint ID ('cp-001'), SHA, or 'base' to roll back before replan.")
+    rpp.add_argument("--verify-cmd", action="append", default=None, help="Explicit verification command for updated plan.")
+    rpp.add_argument("--verify-env", action="append", default=None, help="Task-level verification env override KEY=VALUE.")
+    rpp.add_argument("--prepare-cmd", action="append", default=None, help="Explicit non-sandbox prepare command for updated plan.")
+    rpp.add_argument("--target-file", action="append", default=None, help="Expected file/dir scope for updated plan.")
+    rpp.add_argument("--fresh-session", action="store_true", help="When rejecting, force a new Builder session instead of resuming.")
 
     # cancel
     cp = sub.add_parser("cancel", help="Stop and block a running task safely.")
@@ -166,11 +194,11 @@ def build_parser() -> argparse.ArgumentParser:
     rcp = sub.add_parser("recover", help="Recover a task interrupted by unexpected process termination.")
     rcp.add_argument("--task-id", default=None, help="Task ID (defaults to active task).")
 
-    # deliver
-    dlp = sub.add_parser("deliver", help="Inspect delivery summary or commit worktree after human confirmation.")
+    # deliver (read-only completion summary; manual confirmation commit gate removed)
+    dlp = sub.add_parser("deliver", help="Inspect read-only completion and isolated branch summary.")
     dlp.add_argument("--task-id", default=None, help="Task ID (defaults to active task).")
-    dlp.add_argument("--confirm-commit", action="store_true", help="Explicitly confirm committing inside the worktree branch.")
-    dlp.add_argument("--commit-message", default=None, help="Commit message when --confirm-commit is set.")
+    dlp.add_argument("--confirm-commit", action="store_true", help="Deprecated no-op flag retained for compatibility.")
+    dlp.add_argument("--commit-message", default=None, help="Deprecated no-op flag retained for compatibility.")
 
     return p
 
@@ -204,6 +232,9 @@ def main(argv: list[str] | None = None) -> int:
                 reasoning_effort=args.reasoning_effort,
                 lock_effort=args.lock_effort,
                 max_repair_rounds=args.max_repair_rounds,
+                max_verify_repairs=args.max_verify_repairs,
+                max_review_repairs=args.max_review_repairs,
+                max_replan_rounds=args.max_replan_rounds,
                 verify_commands=args.verify_cmd,
                 verify_env=args.verify_env,
                 prepare_commands=args.prepare_cmd,
@@ -307,9 +338,36 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "diff":
-            diff = orch.get_diff(args.task_id, include_diff=not args.summary_only)
+            diff = orch.get_diff(args.task_id, include_diff=not args.summary_only, from_ref=args.from_ref)
             _print_json(diff)
             return 0
+
+        if args.command == "checkpoints":
+            _print_json(orch.list_checkpoints(args.task_id))
+            return 0
+
+        if args.command == "rollback":
+            _print_json(orch.rollback_task(args.task_id, target_ref=args.to, reason=args.reason))
+            return 0
+
+        if args.command == "replan":
+            plan_txt = None
+            if args.plan_file is not None or args.plan_text is not None:
+                plan_txt = _read_text_arg(args.plan_text, args.plan_file)
+            res = orch.resolve_plan_challenge(
+                args.task_id,
+                decision=args.decision,
+                reason=args.reason,
+                plan_text=plan_txt,
+                rollback_to=args.rollback_to,
+                verify_commands=args.verify_cmd,
+                verify_env=args.verify_env,
+                prepare_commands=args.prepare_cmd,
+                target_files=args.target_file,
+                fresh_session=args.fresh_session,
+            )
+            _print_json(res)
+            return 0 if res.get("ok") else 2
 
         if args.command == "cancel":
             _print_json(orch.cancel_task(args.task_id, reason=args.reason))

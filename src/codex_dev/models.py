@@ -22,6 +22,22 @@ DEFAULT_EFFORT_BY_COMPLEXITY: dict[str, str] = {
     "high": "high",
 }
 
+EXECUTION_MODE_BUILD = "build"
+EXECUTION_MODE_VERIFY_REPAIR = "verify_repair"
+EXECUTION_MODE_REVIEW_REPAIR = "review_repair"
+EXECUTION_MODE_REPLAN = "replan"
+EXECUTION_MODE_RETRY = "retry"
+
+VALID_EXECUTION_MODES: frozenset[str] = frozenset(
+    {
+        EXECUTION_MODE_BUILD,
+        EXECUTION_MODE_VERIFY_REPAIR,
+        EXECUTION_MODE_REVIEW_REPAIR,
+        EXECUTION_MODE_REPLAN,
+        EXECUTION_MODE_RETRY,
+    }
+)
+
 
 @dataclass(frozen=True)
 class ModelSelection:
@@ -33,6 +49,15 @@ class ModelSelection:
     reasoning_effort: str | None = None
     effort_escalated_from: str | None = None
     effort_locked: bool = False
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    execution_mode: str  # build | verify_repair | review_repair | replan | retry
+    session_strategy: str  # new | resume
+    resume_session_id: str | None
+    selection: ModelSelection
+    fallback_note: str | None = None
 
 
 def get_authorized_models(config: dict[str, Any]) -> list[str]:
@@ -655,6 +680,296 @@ def promote_policy_for_plan_scope(
     }
 
 
+def _next_effort(
+    current_effort: str,
+    model_id: str,
+    effort_order: list[str],
+    cached_models: list[dict[str, Any]] | None = None,
+) -> str | None:
+    supported = get_model_supported_efforts(model_id, cached_models)
+    effective_order = [e for e in effort_order if not supported or e in supported]
+    if current_effort in effective_order:
+        idx = effective_order.index(current_effort)
+        if idx + 1 < len(effective_order):
+            return effective_order[idx + 1]
+    return None
+
+
+def _next_model(
+    current_model: str,
+    task_model_policy: dict[str, Any],
+    config: dict[str, Any],
+) -> str | None:
+    authorized = get_authorized_models(config)
+    esc_order = [m for m in (task_model_policy.get("escalation_order") or []) if m in authorized]
+    if current_model in esc_order:
+        idx = esc_order.index(current_model)
+        if idx + 1 < len(esc_order):
+            return validate_model_id(esc_order[idx + 1], config)
+    return None
+
+
+def select_execution_plan(
+    task_model_policy: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    execution_mode: str,
+    verify_repair_streak: int = 0,
+    max_verify_resume_rounds: int = 2,
+    active_session: dict[str, Any] | None = None,
+    retry_prefer_resume: bool = False,
+    override_model: str | None = None,
+    override_effort: str | None = None,
+    explicit_escalate: bool = False,
+    cached_models: list[dict[str, Any]] | None = None,
+) -> ExecutionPlan:
+    """Determine (session_strategy, resume_session_id, model, reasoning_effort) for one of the 5 execution modes.
+
+    Verification Repair policy:
+      - Round 1 (streak == 1): Resume same session, same model, same effort (maximize prompt cache hit).
+      - Round 2 (streak == 2): Resume same session, same model, escalate reasoning_effort by 1 step (if auto & unlocked).
+      - Round 3+ (streak > max_verify_resume_rounds): Fresh session ('new') + escalate model (fallback to effort if at top model).
+    Review Repair policy:
+      - Always fresh session ('new'); retain model & effort unless explicitly overridden/escalated.
+    Replan / Build policy:
+      - Always fresh session ('new').
+    Retry policy:
+      - Never escalates model or effort; session_strategy follows `retry_prefer_resume` if active thread_id exists.
+    """
+    eff_mode = execution_mode if execution_mode in VALID_EXECUTION_MODES else EXECUTION_MODE_BUILD
+    policy_mode = str(task_model_policy.get("mode") or "auto")
+    locked = bool(task_model_policy.get("locked", False))
+    allow_escalation = bool(task_model_policy.get("allow_escalation", True)) and not locked
+    effort_locked = bool(task_model_policy.get("effort_locked", False))
+    max_auto_effort = _normalize_max_auto_effort(task_model_policy.get("max_auto_effort", "xhigh"))
+    effort_order = _normalize_effort_order(task_model_policy.get("effort_escalation_order"), max_auto_effort)
+
+    current_model = validate_model_id(
+        str(task_model_policy.get("current_model") or task_model_policy.get("initial_model") or ""),
+        config,
+    )
+    current_effort_raw = str(
+        task_model_policy.get("current_reasoning_effort")
+        or task_model_policy.get("reasoning_effort")
+        or "medium"
+    )
+    current_effort, _ = validate_reasoning_effort(
+        current_effort_raw,
+        model_id=current_model,
+        cached_models=cached_models,
+        max_effort=max_auto_effort,
+        clamp=True,
+    )
+
+    session_tid = (
+        str(active_session.get("thread_id") or "").strip()
+        if isinstance(active_session, dict)
+        else ""
+    ) or None
+    session_model = (
+        str(active_session.get("model") or "").strip()
+        if isinstance(active_session, dict)
+        else ""
+    ) or None
+
+    chosen_model = current_model
+    chosen_mode = policy_mode
+    model_escalated_from: str | None = None
+    chosen_effort = current_effort
+    effort_escalated_from: str | None = None
+    session_strategy = "new"
+    resume_session_id: str | None = None
+    fallback_note: str | None = None
+    reason_parts: list[str] = []
+
+    # Handle explicit overrides first
+    if override_model:
+        validated = validate_model_id(override_model, config)
+        if locked and validated != current_model:
+            raise InvalidModelError(
+                f"Task model is locked to '{current_model}'. Unlock or start a new task to change to '{validated}'."
+            )
+        if validated != current_model:
+            model_escalated_from = current_model
+        chosen_model = validated
+        chosen_mode = "manual"
+        reason_parts.append(f"Explicit model override to '{validated}'.")
+
+    if override_effort is not None:
+        validated_eff, _ = validate_reasoning_effort(
+            override_effort,
+            model_id=chosen_model,
+            cached_models=cached_models,
+            clamp=False,
+        )
+        if effort_locked and validated_eff != current_effort:
+            raise InvalidModelError(
+                f"Task reasoning effort is locked to '{current_effort}'. "
+                f"Unlock or start a new task to change to '{validated_eff}'."
+            )
+        if validated_eff != current_effort:
+            effort_escalated_from = current_effort
+        chosen_effort = validated_eff
+        reason_parts.append(f"Explicit reasoning_effort override to '{chosen_effort}'.")
+
+    if eff_mode == EXECUTION_MODE_BUILD:
+        session_strategy = "new"
+        if not reason_parts:
+            reason_parts.append(
+                str(
+                    task_model_policy.get("initial_reason")
+                    or f"Build mode (new session): '{chosen_model}' (effort='{chosen_effort}')."
+                )
+            )
+    elif eff_mode == EXECUTION_MODE_REPLAN:
+        session_strategy = "new"
+        if not reason_parts:
+            reason_parts.append(
+                f"Replan mode (new session with updated PLAN): '{chosen_model}' (effort='{chosen_effort}')."
+            )
+    elif eff_mode == EXECUTION_MODE_RETRY:
+        # Strict non-escalation invariant for Retry
+        if retry_prefer_resume and session_tid and (session_model is None or session_model == chosen_model):
+            session_strategy = "resume"
+            resume_session_id = session_tid
+            reason_parts.append(
+                f"Retry mode (resume session {session_tid[:12]}): retaining '{chosen_model}' (effort='{chosen_effort}', no escalation)."
+            )
+        else:
+            session_strategy = "new"
+            if retry_prefer_resume and not session_tid:
+                fallback_note = "No active thread_id available for retry resume; starting fresh session."
+            reason_parts.append(
+                f"Retry mode (new session): retaining '{chosen_model}' (effort='{chosen_effort}', no escalation)."
+            )
+    elif eff_mode == EXECUTION_MODE_REVIEW_REPAIR:
+        session_strategy = "new"
+        if explicit_escalate and not override_model and policy_mode == "auto" and allow_escalation:
+            nxt = _next_model(current_model, task_model_policy, config)
+            if nxt:
+                model_escalated_from = current_model
+                chosen_model = nxt
+                reason_parts.append(
+                    f"Review Repair (new session): explicitly escalated model '{current_model}' -> '{chosen_model}'."
+                )
+        if override_effort is None:
+            chosen_effort, clamp_note = validate_reasoning_effort(
+                current_effort,
+                model_id=chosen_model,
+                cached_models=cached_models,
+                max_effort=max_auto_effort,
+                clamp=True,
+            )
+            if clamp_note:
+                reason_parts.append(clamp_note)
+        if not reason_parts:
+            reason_parts.append(
+                f"Review Repair (new session, slim context): retaining '{chosen_model}' (effort='{chosen_effort}')."
+            )
+    elif eff_mode == EXECUTION_MODE_VERIFY_REPAIR:
+        streak = max(1, int(verify_repair_streak))
+        resume_cap = max(0, int(max_verify_resume_rounds))
+        can_resume = bool(
+            session_tid
+            and (session_model is None or session_model == chosen_model)
+            and model_escalated_from is None
+            and not explicit_escalate
+        )
+
+        if streak <= resume_cap and can_resume:
+            session_strategy = "resume"
+            resume_session_id = session_tid
+            if streak == 1:
+                # Round 1: Same model + same effort to maximize prompt cache hit
+                if not reason_parts:
+                    reason_parts.append(
+                        f"Verification Repair #{streak} (resume {session_tid[:12]}): "
+                        f"retaining same model '{chosen_model}' and effort '{chosen_effort}' for cache reuse."
+                    )
+            else:
+                # Round 2 (within resume_cap): Same model + escalate effort by 1 step
+                if override_effort is None and policy_mode == "auto" and not effort_locked:
+                    nxt_eff = _next_effort(chosen_effort, chosen_model, effort_order, cached_models)
+                    if nxt_eff:
+                        effort_escalated_from = chosen_effort
+                        chosen_effort = nxt_eff
+                        reason_parts.append(
+                            f"Verification Repair #{streak} (resume {session_tid[:12]}): "
+                            f"same model '{chosen_model}', escalated effort '{effort_escalated_from}' -> '{chosen_effort}'."
+                        )
+                if not reason_parts:
+                    reason_parts.append(
+                        f"Verification Repair #{streak} (resume {session_tid[:12]}): "
+                        f"retaining same model '{chosen_model}' (effort='{chosen_effort}')."
+                    )
+        else:
+            # Round 3+ (past resume cap) OR no resumable session / explicit escalation -> Fresh session + escalate model
+            session_strategy = "new"
+            if streak <= resume_cap and not session_tid:
+                fallback_note = "No resumable thread_id available; fell back to fresh session for Verification Repair."
+            should_esc_model = (
+                (streak > resume_cap or explicit_escalate)
+                and not override_model
+                and policy_mode == "auto"
+                and allow_escalation
+            )
+            if should_esc_model:
+                nxt_m = _next_model(current_model, task_model_policy, config)
+                if nxt_m:
+                    model_escalated_from = current_model
+                    chosen_model = nxt_m
+                    reason_parts.append(
+                        f"Verification Repair #{streak} (new session after {resume_cap} resume round(s)): "
+                        f"escalated model '{current_model}' -> '{chosen_model}'."
+                    )
+            if override_effort is None:
+                chosen_effort, clamp_note = validate_reasoning_effort(
+                    current_effort,
+                    model_id=chosen_model,
+                    cached_models=cached_models,
+                    max_effort=max_auto_effort,
+                    clamp=True,
+                )
+                if clamp_note:
+                    reason_parts.append(clamp_note)
+                if (
+                    model_escalated_from is None
+                    and streak >= 2
+                    and policy_mode == "auto"
+                    and not effort_locked
+                ):
+                    nxt_eff = _next_effort(chosen_effort, chosen_model, effort_order, cached_models)
+                    if nxt_eff:
+                        effort_escalated_from = chosen_effort
+                        chosen_effort = nxt_eff
+                        reason_parts.append(
+                            f"Verification Repair #{streak} (new session): "
+                            f"escalated effort '{effort_escalated_from}' -> '{chosen_effort}'."
+                        )
+            if not reason_parts:
+                reason_parts.append(
+                    f"Verification Repair #{streak} (new session): using '{chosen_model}' (effort='{chosen_effort}')."
+                )
+
+    selection = ModelSelection(
+        model=chosen_model,
+        mode=chosen_mode,
+        locked=locked,
+        reason=" ".join(reason_parts),
+        escalated_from=model_escalated_from,
+        reasoning_effort=chosen_effort,
+        effort_escalated_from=effort_escalated_from,
+        effort_locked=effort_locked,
+    )
+    return ExecutionPlan(
+        execution_mode=eff_mode,
+        session_strategy=session_strategy,
+        resume_session_id=resume_session_id,
+        selection=selection,
+        fallback_note=fallback_note,
+    )
+
+
 def make_model_history_entry(
     *,
     round_num: int,
@@ -664,9 +979,12 @@ def make_model_history_entry(
     mode: str = "auto",
     reason: str = "",
     token_usage: dict[str, Any] | None = None,
+    execution_mode: str | None = None,
+    session_strategy: str | None = None,
+    thread_id: str | None = None,
 ) -> dict[str, Any]:
     """Create a structured per-round model usage ledger record."""
-    return {
+    entry: dict[str, Any] = {
         "round": round_num,
         "role": role,
         "model": selection.model if selection else (model_name or "unknown"),
@@ -679,3 +997,10 @@ def make_model_history_entry(
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "token_usage": token_usage,
     }
+    if execution_mode is not None:
+        entry["execution_mode"] = execution_mode
+    if session_strategy is not None:
+        entry["session_strategy"] = session_strategy
+    if thread_id is not None:
+        entry["thread_id"] = thread_id
+    return entry

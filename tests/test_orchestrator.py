@@ -185,27 +185,34 @@ class TestCodexDevOrchestrator(unittest.TestCase):
         self.assertEqual(rr["state"]["status"], STATE_REVIEWING)
         self.assertEqual(rr["state"]["token_usage"]["total_tokens"], 1550)
 
-        # Verify untracked file and modified file both appear in diff inspection
+        # Verify both newly added file and modified file appear in cumulative diff (committed as checkpoint)
         diff = self.orch.get_diff(tid)
         self.assertIn("calc.py", diff["modified"])
-        self.assertIn("notes.txt", diff["untracked"])
+        self.assertIn("notes.txt", diff["added"])
         self.assertEqual(diff["files_changed_count"], 2)
 
         # Verify main repo uncommitted work was NEVER touched or overwritten
         self.assertTrue((repo / "dirty_user_file.txt").is_file())
         self.assertIn("# user local dirty edit", (repo / "calc.py").read_text(encoding="utf-8"))
 
-        # Semantic Code Review approval -> COMPLETED
+        # Semantic Code Review approval -> COMPLETED with clean committed worktree (no manual delivery gate)
         rev = self.orch.record_review(tid, verdict="approve", summary="Clean implementation, all criteria met.")
         self.assertTrue(rev["ok"])
+        self.assertEqual(rev["next_action"], "completed")
+        self.assertTrue(rev["worktree_clean"])
         self.assertEqual(rev["state"]["status"], STATE_COMPLETED)
+        self.assertTrue(rev["state"]["delivery"]["committed"])
+        self.assertTrue(rev["state"]["delivery"]["clean"])
 
-        # Verify all persistent task artifacts exist
+        # Verify all persistent task artifacts exist (including versioned contract + checkpoints.json)
         tdir = self.orch.store.task_dir(tid)
         for fname in (
             "task.json",
             "PLAN.md",
+            "PLAN.v1.md",
             "contract.json",
+            "contract.v1.json",
+            "checkpoints.json",
             "EXECUTION_LOG.md",
             "RESULT.json",
             "state.json",
@@ -215,16 +222,16 @@ class TestCodexDevOrchestrator(unittest.TestCase):
         ):
             self.assertTrue((tdir / fname).is_file(), f"Missing persisted artifact: {fname}")
 
-        # Default deliver does NOT auto-commit
-        deliv_dry = self.orch.deliver_task(tid, confirm_commit=False)
-        self.assertFalse(deliv_dry["committed"])
-        self.assertTrue(deliv_dry["requires_confirmation"])
-
-        # Explicit human-confirmed commit commits strictly in worktree branch
-        deliv_ok = self.orch.deliver_task(tid, confirm_commit=True, commit_message="feat: add multiply")
-        self.assertTrue(deliv_ok["committed"])
+        # deliver_task is now a read-only completion summary; manual confirmation gate is removed
+        deliv_summary = self.orch.deliver_task(tid)
+        self.assertTrue(deliv_summary["completed"])
+        self.assertTrue(deliv_summary["committed"])
+        self.assertFalse(deliv_summary["requires_confirmation"])
+        self.assertTrue(deliv_summary["worktree_clean"])
+        wt_status = _git(Path(init_res["task"]["worktree_path"]), "status", "--porcelain=v1")
+        self.assertEqual(wt_status, "")
         wt_log = _git(Path(init_res["task"]["worktree_path"]), "log", "-1", "--pretty=%s")
-        self.assertEqual(wt_log, "feat: add multiply")
+        self.assertIn("codex-dev(cp-001/post_build)", wt_log)
         # Main repo HEAD still at initial commit
         self.assertEqual(_git(repo, "log", "-1", "--pretty=%s"), "initial commit")
 
@@ -237,27 +244,32 @@ class TestCodexDevOrchestrator(unittest.TestCase):
         tid = self.orch.init_task(name="Auto repair test", repo_path=repo, complexity="low")["task"]["task_id"]
         self.orch.save_plan(tid, PLAN_PY)
 
-        # Round 0: Codex introduces bug -> independent verification catches test_failure -> REVISING (round=1)
+        # Round 0: Codex introduces bug -> independent verification catches test_failure -> REVISING (verify_repair #1)
         r0 = self.orch.run_round(tid)
         self.assertFalse(r0["ok"])
         self.assertEqual(r0["next_action"], "repair_available")
         self.assertEqual(r0["state"]["status"], STATE_REVISING)
         self.assertEqual(r0["state"]["failure_category"], "test_failure")
         self.assertEqual(r0["state"]["repair_round"], 1)
+        self.assertEqual(r0["state"]["next_execution_mode"], "verify_repair")
         self.assertTrue((self.orch.store.task_dir(tid) / "FEEDBACK.md").is_file())
 
-        # Round 1: Auto mode escalates model within authorized list (gpt-6-luna -> gpt-6.2-sol) and fixes bug
+        # Round 1 (Verification Repair #1): Resumes same session with same model & effort to maximize prompt cache hit
         r1 = self.orch.run_round(tid)
         self.assertTrue(r1["ok"])
         self.assertEqual(r1["state"]["status"], STATE_REVIEWING)
 
         calls = json.loads(rec.read_text(encoding="utf-8"))
         self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["subcommand"], "exec")
         self.assertEqual(calls[0]["model"], "gpt-6-luna")
-        self.assertEqual(calls[1]["model"], "gpt-6.2-sol")
+        self.assertEqual(calls[1]["subcommand"], "resume")
+        self.assertEqual(calls[1]["session_id"], "mock-thread-001")
+        self.assertEqual(calls[1]["model"], "gpt-6-luna")
         self.assertTrue(calls[1]["has_feedback"])
+        self.assertFalse(calls[1]["has_full_plan"])
 
-        # Now test review request_changes -> REVISING -> approve
+        # Now test review request_changes -> fresh-session Review Repair -> approve
         rev1 = self.orch.record_review(
             tid,
             verdict="request_changes",
@@ -268,11 +280,14 @@ class TestCodexDevOrchestrator(unittest.TestCase):
         self.assertEqual(rev1["state"]["status"], STATE_REVISING)
         self.assertEqual(rev1["state"]["failure_category"], "review_failure")
         self.assertEqual(rev1["state"]["repair_round"], 2)
+        self.assertEqual(rev1["state"]["next_execution_mode"], "review_repair")
 
+        os.environ["MOCK_CODEX_SCENARIO"] = "review_repair_then_pass"
         r2 = self.orch.run_round(tid)
         self.assertTrue(r2["ok"])
         rev2 = self.orch.record_review(tid, verdict="approve", summary="Approved after fix.")
         self.assertEqual(rev2["state"]["status"], STATE_COMPLETED)
+        self.assertTrue(rev2["worktree_clean"])
 
     def test_03_retry_limit_exceeded_blocks_task(self) -> None:
         repo = _create_python_repo(self.tmp_path)
@@ -897,10 +912,7 @@ class TestCodexDevOrchestrator(unittest.TestCase):
             json.dumps({"fetched_at": stale_ts, "models": [{"slug": "gpt-6-luna"}]}) + "\n",
             encoding="utf-8",
         )
-        # Pre-seed a legacy symlink in isolated codex_home to ensure upgrade never writes through to ~/.codex
-        pre_iso = (self.orch.home_dir / "codex_home").resolve()
-        pre_iso.mkdir(parents=True, exist_ok=True)
-        (pre_iso / "models_cache.json").symlink_to(fake_user_codex / "models_cache.json")
+        # Pre-seed a legacy symlink in per-task isolated codex_home after init to ensure upgrade never writes through to ~/.codex
         (fake_user_codex / "AGENTS.md").write_text("# Personal instructions\n", encoding="utf-8")
         (fake_user_codex / "skills").mkdir(exist_ok=True)
         (fake_user_codex / "skills" / "custom.md").write_text("personal skill\n", encoding="utf-8")
@@ -911,8 +923,11 @@ class TestCodexDevOrchestrator(unittest.TestCase):
             rec_file = self.tmp_path / "iso_record.json"
             os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec_file)
 
-            # 1) Default strict isolation: isolated CODEX_HOME + disabled plugins/apps/hooks/skill_search
+            # 1) Default strict isolation: per-task isolated CODEX_HOME + disabled plugins/apps/hooks/skill_search
             tid = self.orch.init_task(name="Strict isolation test", repo_path=repo)["task"]["task_id"]
+            pre_iso = (self.orch.store.task_dir(tid) / "codex_home").resolve()
+            pre_iso.mkdir(parents=True, exist_ok=True)
+            (pre_iso / "models_cache.json").symlink_to(fake_user_codex / "models_cache.json")
             self.orch.save_plan(tid, PLAN_PY)
             res = self.orch.execute_round(tid)
             self.assertTrue(res["ok"])
@@ -920,9 +935,10 @@ class TestCodexDevOrchestrator(unittest.TestCase):
             records = json.loads(rec_file.read_text(encoding="utf-8"))
             self.assertEqual(len(records), 1)
             rec = records[0]
-            expected_iso = str((self.orch.home_dir / "codex_home").resolve())
+            expected_iso = str((self.orch.store.task_dir(tid) / "codex_home").resolve())
             self.assertEqual(rec["env_codex_home"], expected_iso)
             self.assertNotEqual(rec["env_codex_home"], str(fake_user_codex.resolve()))
+            self.assertFalse(rec["ephemeral"])
             for feat in ("api_key_model_discovery", "plugins", "apps", "hooks", "skill_search"):
                 self.assertIn(feat, rec["disabled"])
             self.assertIn("notify=[]", rec["configs"])
@@ -1382,13 +1398,14 @@ class TestCodexDevOrchestrator(unittest.TestCase):
         ev_types = [e.get("type") for e in self.orch.store.read_events(tid)]
         self.assertIn("execution_invariant_failed", ev_types)
 
-        # Round 1 auto-escalates gpt-6-luna -> gpt-6.2-sol and passes verification
+        # Round 1 resumes same session & model cleanly to finish partial work and passes verification
         r1 = self.orch.run_round(tid)
         self.assertTrue(r1["ok"])
         self.assertEqual(r1["stage"], "verify")
         self.assertEqual(r1["next_action"], "review_required")
         self.assertEqual(r1["state"]["status"], STATE_REVIEWING)
-        self.assertEqual(r1["state"]["model_policy"]["current_model"], "gpt-6.2-sol")
+        self.assertEqual(r1["state"]["session_strategy"], "resume")
+        self.assertEqual(r1["state"]["model_policy"]["current_model"], "gpt-6-luna")
 
         # 2) status='completed' with zero diff trips 'empty_diff', and exhausts retries cleanly
         os.environ["MOCK_CODEX_SCENARIO"] = "empty_diff_completed"
@@ -2182,6 +2199,400 @@ Add standalone documents with migration, API, and integration tests.
             server2.shutdown()
             server2.server_close()
             srv2_thread.join(timeout=2)
+
+    def test_38_fine_grained_checkpoints_versioned_contract_and_controlled_rollback(self) -> None:
+        repo = _create_python_repo(self.tmp_path / "cp_repo")
+        (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        _git(repo, "add", ".gitignore")
+        _git(repo, "commit", "-m", "add gitignore")
+
+        os.environ["MOCK_CODEX_SCENARIO"] = "success"
+        tid = self.orch.init_task(
+            name="Checkpoints and rollback",
+            repo_path=repo,
+            prepare_commands=["python3 -c \"from pathlib import Path; Path('prepared.lock').write_text('lock\\n')\""],
+        )["task"]["task_id"]
+        self.orch.save_plan(tid, PLAN_PY)
+
+        # Simulate ignored dependency cache directory in worktree that MUST survive rollback (`git clean -fd`, never `-fdx`)
+        wt = Path(self.orch.store.load_task_meta(tid)["worktree_path"])
+        (wt / "node_modules").mkdir(parents=True, exist_ok=True)
+        (wt / "node_modules" / "pkg.txt").write_text("cached dep\n", encoding="utf-8")
+
+        rr = self.orch.run_round(tid)
+        self.assertTrue(rr["ok"])
+        self.assertEqual(rr["state"]["status"], STATE_REVIEWING)
+
+        cp_info = self.orch.list_checkpoints(tid)
+        cps = cp_info["checkpoints"]
+        self.assertEqual(len(cps), 2)
+        self.assertEqual(cps[0]["checkpoint_id"], "cp-001")
+        self.assertEqual(cps[0]["stage"], "post_prepare")
+        self.assertEqual(cps[0]["verification_status"], "not_applicable")
+        self.assertEqual(cps[1]["checkpoint_id"], "cp-002")
+        self.assertEqual(cps[1]["stage"], "post_build")
+        self.assertEqual(cps[1]["plan_version"], 1)
+        self.assertEqual(cps[1]["verification_status"], "passed")
+        self.assertTrue(cp_info["worktree_clean"])
+        self.assertEqual(len(cp_info["plan_versions"]), 1)
+
+        # Delta diff relative to cp-001 excludes prepare artifact and shows only Builder edits
+        delta = self.orch.get_diff(tid, from_ref="cp-001", include_diff=False)
+        self.assertNotIn("prepared.lock", delta["all_changed_files"])
+        self.assertIn("calc.py", delta["all_changed_files"])
+
+        # Add stray untracked non-ignored file, then roll back to cp-001
+        (wt / "stray.tmp").write_text("junk\n", encoding="utf-8")
+        rb = self.orch.rollback_task(tid, target_ref="cp-001", reason="Discard post_build edits")
+        self.assertTrue(rb["ok"])
+        self.assertTrue(rb["clean"])
+        self.assertEqual(rb["rolled_back_checkpoints"], ["cp-002"])
+        self.assertEqual(rb["current_head"], cps[0]["commit_sha"])
+        # Stray file removed, prepared.lock preserved, ignored node_modules preserved!
+        self.assertFalse((wt / "stray.tmp").exists())
+        self.assertTrue((wt / "prepared.lock").is_file())
+        self.assertTrue((wt / "node_modules" / "pkg.txt").is_file())
+        cps_after = self.orch.list_checkpoints(tid)["checkpoints"]
+        self.assertEqual(cps_after[0]["status"], "active")
+        self.assertEqual(cps_after[1]["status"], "rolled_back")
+
+    def test_39_verify_repair_2_round_resume_then_escalate_new_session(self) -> None:
+        repo = _create_python_repo(self.tmp_path / "vr_3round_repo")
+        rec = self.tmp_path / "vr_3round_record.json"
+        os.environ["MOCK_CODEX_SCENARIO"] = "verify_repair_3_rounds"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec)
+
+        tid = self.orch.init_task(
+            name="Verify repair 3 rounds",
+            repo_path=repo,
+            complexity="low",  # initial: gpt-6-luna, effort=low
+            max_verify_repairs=4,
+        )["task"]["task_id"]
+        self.orch.save_plan(tid, PLAN_PY)
+
+        # Round 0 (Build): new session, gpt-6-luna, effort=low -> verify fails
+        r0 = self.orch.run_round(tid)
+        self.assertFalse(r0["ok"])
+        self.assertEqual(r0["next_action"], "repair_available")
+        self.assertEqual(r0["state"]["next_execution_mode"], "verify_repair")
+        self.assertEqual(r0["state"]["verify_repair_streak"], 1)
+
+        # Round 1 (Verify Repair #1): RESUME explicit SESSION_ID, SAME model, SAME effort (low)
+        r1 = self.orch.run_round(tid)
+        self.assertFalse(r1["ok"])
+        self.assertEqual(r1["state"]["verify_repair_streak"], 2)
+
+        # Round 2 (Verify Repair #2): RESUME explicit SESSION_ID, SAME model, ESCALATED effort (low -> medium)
+        r2 = self.orch.run_round(tid)
+        self.assertFalse(r2["ok"])
+        self.assertEqual(r2["state"]["verify_repair_streak"], 3)
+
+        # Round 3 (Verify Repair #3): FRESH session ('exec') + ESCALATED model (gpt-6-luna -> gpt-6.2-sol) -> passes!
+        r3 = self.orch.run_round(tid)
+        self.assertTrue(r3["ok"])
+        self.assertEqual(r3["state"]["status"], STATE_REVIEWING)
+        self.assertEqual(r3["state"]["verify_repair_streak"], 0)
+
+        calls = json.loads(rec.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 4)
+        # Call 0: Build
+        self.assertEqual(calls[0]["subcommand"], "exec")
+        self.assertEqual(calls[0]["model"], "gpt-6-luna")
+        self.assertEqual(calls[0]["reasoning_effort"], "low")
+        self.assertTrue(calls[0]["has_full_plan"])
+        # Call 1: Verify Repair R1 (resume, same model, same effort, NO full plan, double-locked sandbox!)
+        self.assertEqual(calls[1]["subcommand"], "resume")
+        self.assertEqual(calls[1]["session_id"], "mock-thread-001")
+        self.assertEqual(calls[1]["model"], "gpt-6-luna")
+        self.assertEqual(calls[1]["reasoning_effort"], "low")
+        self.assertFalse(calls[1]["has_full_plan"])
+        self.assertEqual(calls[1]["sandbox"], "workspace-write")
+        self.assertIn('sandbox_mode="workspace-write"', calls[1]["configs"])
+        self.assertIn("sandbox_workspace_write.network_access=false", calls[1]["configs"])
+        # Call 2: Verify Repair R2 (resume, same model, effort escalated low -> medium)
+        self.assertEqual(calls[2]["subcommand"], "resume")
+        self.assertEqual(calls[2]["session_id"], "mock-thread-001")
+        self.assertEqual(calls[2]["model"], "gpt-6-luna")
+        self.assertEqual(calls[2]["reasoning_effort"], "medium")
+        self.assertFalse(calls[2]["has_full_plan"])
+        # Call 3: Verify Repair R3 (new session, model escalated gpt-6-luna -> gpt-6.2-sol, full plan restored)
+        self.assertEqual(calls[3]["subcommand"], "exec")
+        self.assertIsNone(calls[3]["session_id"])
+        self.assertEqual(calls[3]["model"], "gpt-6.2-sol")
+        self.assertTrue(calls[3]["has_full_plan"])
+
+    def test_40_resume_startup_failure_deterministic_fallback_to_new_session(self) -> None:
+        repo = _create_python_repo(self.tmp_path / "resume_fb_repo")
+        rec = self.tmp_path / "resume_fb_record.json"
+        os.environ["MOCK_CODEX_SCENARIO"] = "resume_corrupt_fallback"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec)
+
+        tid = self.orch.init_task(name="Resume fallback test", repo_path=repo, complexity="low")["task"]["task_id"]
+        self.orch.save_plan(tid, PLAN_PY)
+
+        r0 = self.orch.run_round(tid)
+        self.assertFalse(r0["ok"])
+
+        # Round 1 attempts resume -> mock fails with "session not found" -> Runner falls back to fresh exec cleanly!
+        r1 = self.orch.run_round(tid)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["state"]["status"], STATE_REVIEWING)
+        self.assertEqual(r1["state"]["session_strategy"], "resume_fallback_new")
+
+        calls = json.loads(rec.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0]["subcommand"], "exec")
+        self.assertEqual(calls[1]["subcommand"], "resume")
+        self.assertEqual(calls[2]["subcommand"], "exec")
+        self.assertTrue(calls[2]["has_full_plan"])
+        ev_types = [e.get("type") for e in self.orch.store.read_events(tid)]
+        self.assertIn("codex_resume_fallback", ev_types)
+
+    def test_41_review_repair_fresh_session_slim_context_and_clean_completion(self) -> None:
+        repo = _create_python_repo(self.tmp_path / "rev_rep_repo")
+        rec = self.tmp_path / "rev_rep_record.json"
+        os.environ["MOCK_CODEX_SCENARIO"] = "review_repair_then_pass"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec)
+
+        plan_with_oos = PLAN_PY + "\n## Out of Scope\n- Do not modify test_calc.py or README files.\n"
+        tid = self.orch.init_task(name="Review repair slim context", repo_path=repo, complexity="medium")["task"]["task_id"]
+        self.orch.save_plan(tid, plan_with_oos)
+
+        r0 = self.orch.run_round(tid)
+        self.assertTrue(r0["ok"])
+        self.assertEqual(r0["state"]["status"], STATE_REVIEWING)
+
+        # Reviewer requests changes with structured pinpointing
+        rev_rc = self.orch.record_review(
+            tid,
+            verdict="request_changes",
+            summary="Missing docstring on multiply()",
+            issues=["calc.py:multiply — Add concise docstring explaining integer multiplication."],
+            feedback="Do not alter add() or test_calc.py.",
+        )
+        self.assertFalse(rev_rc["ok"])
+        self.assertEqual(rev_rc["state"]["next_execution_mode"], "review_repair")
+        self.assertIsNone(rev_rc["state"]["active_session"])
+        self.assertEqual(rev_rc["state"]["quotas"]["review_repair_count"], 1)
+
+        r1 = self.orch.run_round(tid)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["state"]["status"], STATE_REVIEWING)
+
+        calls = json.loads(rec.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 2)
+        # Review Repair MUST be a fresh session WITHOUT full PLAN, WITH essential constraints + feedback + pointers!
+        rev_call = calls[1]
+        self.assertEqual(rev_call["subcommand"], "exec")
+        self.assertIsNone(rev_call["session_id"])
+        self.assertFalse(rev_call["has_full_plan"])
+        self.assertTrue(rev_call["has_review_feedback"])
+        self.assertIn("=== ESSENTIAL CONSTRAINTS (SLIM CONTRACT) ===", rev_call["prompt"])
+        self.assertIn("Out of Scope", rev_call["prompt"])
+        self.assertIn("=== LIGHTWEIGHT POINTERS ===", rev_call["prompt"])
+        self.assertIn("cp-001", rev_call["prompt"])
+        self.assertIn("Missing docstring on multiply()", rev_call["prompt"])
+
+        # Approve -> COMPLETED with clean worktree and approved checkpoint
+        rev_ok = self.orch.record_review(tid, verdict="approve", summary="Docstring added cleanly.")
+        self.assertTrue(rev_ok["ok"])
+        self.assertEqual(rev_ok["next_action"], "completed")
+        self.assertTrue(rev_ok["worktree_clean"])
+        cps = self.orch.list_checkpoints(tid)["checkpoints"]
+        self.assertEqual(len(cps), 2)
+        self.assertEqual(cps[1]["stage"], "post_review_repair")
+        self.assertEqual(cps[1]["review_status"], "approved")
+
+    def test_42_plan_challenge_invalid_rejected_and_valid_replan_with_rollback(self) -> None:
+        repo = _create_python_repo(self.tmp_path / "replan_repo")
+        rec = self.tmp_path / "replan_record.json"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec)
+
+        # 1) Invalid plan_challenge (empty evidence) rejected deterministically without burning Replan quota
+        os.environ["MOCK_CODEX_SCENARIO"] = "plan_challenge_no_evidence"
+        tid_inv = self.orch.init_task(name="Invalid challenge test", repo_path=repo)["task"]["task_id"]
+        self.orch.save_plan(tid_inv, PLAN_PY)
+        c0 = self.orch.run_round(tid_inv)
+        self.assertFalse(c0["ok"])
+        self.assertEqual(c0["next_action"], "challenge_rejected_retry")
+        self.assertEqual(c0["state"]["quotas"]["replan_count"], 0)
+        c1 = self.orch.run_round(tid_inv)
+        self.assertTrue(c1["ok"])
+        self.assertEqual(c1["state"]["status"], STATE_REVIEWING)
+
+        # 2) Valid plan_challenge -> Planner rejects (Replan quota stays 0) -> Builder completes
+        os.environ["MOCK_CODEX_SCENARIO"] = "plan_challenge_valid"
+        tid_rej = self.orch.init_task(name="Reject challenge test", repo_path=repo)["task"]["task_id"]
+        self.orch.save_plan(tid_rej, PLAN_PY)
+        j0 = self.orch.run_round(tid_rej)
+        self.assertFalse(j0["ok"])
+        self.assertEqual(j0["next_action"], "plan_challenge_review")
+        self.assertEqual(j0["state"]["status"], STATE_BLOCKED)
+        self.assertEqual(j0["state"]["failure_category"], "plan_challenge_pending")
+        self.assertIsNotNone(j0["plan_challenge"]["pre_replan_checkpoint_id"])
+
+        rej_res = self.orch.resolve_plan_challenge(
+            tid_rej,
+            decision="reject",
+            reason="PLAN already specifies multiply(a, b); implement as written.",
+        )
+        self.assertTrue(rej_res["ok"])
+        self.assertEqual(rej_res["state"]["quotas"]["replan_count"], 0)
+        j1 = self.orch.run_round(tid_rej)
+        self.assertTrue(j1["ok"])
+        self.assertEqual(j1["state"]["status"], STATE_REVIEWING)
+
+        # 3) Valid plan_challenge -> Planner accepts with controlled rollback to base + PLAN v2 -> Replan completes!
+        tid_acc = self.orch.init_task(name="Accept replan test", repo_path=repo)["task"]["task_id"]
+        self.orch.save_plan(tid_acc, PLAN_PY)
+        a0 = self.orch.run_round(tid_acc)
+        self.assertEqual(a0["next_action"], "plan_challenge_review")
+        wt_acc = Path(self.orch.store.load_task_meta(tid_acc)["worktree_path"])
+        self.assertTrue((wt_acc / "draft_before_replan.txt").is_file())
+
+        plan_v2 = PLAN_PY.replace("Implement multiply", "Implement multiply (v2 clarified)")
+        acc_res = self.orch.resolve_plan_challenge(
+            tid_acc,
+            decision="accept",
+            reason="Confirmed API alignment in test_calc.py; rolling back draft and locking PLAN v2.",
+            plan_text=plan_v2,
+            rollback_to="base",
+        )
+        self.assertTrue(acc_res["ok"])
+        self.assertEqual(acc_res["contract"]["plan_version"], 2)
+        self.assertEqual(acc_res["state"]["plan_version"], 2)
+        self.assertEqual(acc_res["state"]["quotas"]["replan_count"], 1)
+        self.assertEqual(acc_res["state"]["next_execution_mode"], "replan")
+        self.assertFalse((wt_acc / "draft_before_replan.txt").exists())
+
+        tdir_acc = self.orch.store.task_dir(tid_acc)
+        self.assertTrue((tdir_acc / "PLAN.v1.md").is_file())
+        self.assertTrue((tdir_acc / "PLAN.v2.md").is_file())
+        self.assertTrue((tdir_acc / "contract.v1.json").is_file())
+        self.assertTrue((tdir_acc / "contract.v2.json").is_file())
+
+        a1 = self.orch.run_round(tid_acc)
+        self.assertTrue(a1["ok"])
+        self.assertEqual(a1["state"]["status"], STATE_REVIEWING)
+        calls = json.loads(rec.read_text(encoding="utf-8"))
+        replan_call = calls[-1]
+        self.assertEqual(replan_call["subcommand"], "exec")
+        self.assertTrue(replan_call["has_full_plan"])
+        self.assertTrue(replan_call["has_retained_work"])
+        cps_acc = self.orch.list_checkpoints(tid_acc)["checkpoints"]
+        self.assertEqual(cps_acc[0]["status"], "rolled_back")
+        self.assertEqual(cps_acc[-1]["plan_version"], 2)
+        self.assertEqual(cps_acc[-1]["stage"], "post_replan")
+        self.assertEqual(cps_acc[-1]["verification_status"], "passed")
+
+    def test_43_retry_transient_mid_turn_resume_and_separated_quotas(self) -> None:
+        repo = _create_python_repo(self.tmp_path / "transient_retry_repo")
+        rec = self.tmp_path / "transient_retry_record.json"
+        os.environ["MOCK_CODEX_SCENARIO"] = "transient_mid_turn_fail_once"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec)
+
+        tid = self.orch.init_task(name="Transient mid-turn retry", repo_path=repo, complexity="low")["task"]["task_id"]
+        self.orch.save_plan(tid, PLAN_PY)
+
+        r0 = self.orch.run_round(tid)
+        self.assertFalse(r0["ok"])
+        self.assertEqual(r0["state"]["status"], STATE_FAILED)
+        self.assertEqual(r0["state"]["next_execution_mode"], "retry")
+        self.assertTrue(r0["state"]["next_retry_prefer_resume"])
+        self.assertEqual(r0["state"]["quotas"]["verify_repair_count"], 0)
+        self.assertEqual(r0["state"]["quotas"]["replan_count"], 0)
+
+        # Retry resumes the interrupted session without escalating model or consuming repair/replan quotas
+        r1 = self.orch.run_round(tid)
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["state"]["status"], STATE_REVIEWING)
+        self.assertEqual(r1["state"]["quotas"]["verify_repair_count"], 0)
+        self.assertEqual(r1["state"]["quotas"]["review_repair_count"], 0)
+        self.assertEqual(r1["state"]["quotas"]["replan_count"], 0)
+
+        calls = json.loads(rec.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["subcommand"], "exec")
+        self.assertEqual(calls[1]["subcommand"], "resume")
+        self.assertEqual(calls[1]["session_id"], "mock-thread-001")
+        self.assertEqual(calls[1]["model"], "gpt-6-luna")
+        self.assertEqual(calls[1]["reasoning_effort"], "low")
+
+    def test_44_cli_checkpoints_rollback_replan_and_diff_from_ref(self) -> None:
+        from codex_dev.cli import main as cli_main
+
+        def run_cli(argv: list[str]) -> tuple[int, dict]:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli_main(["--home", str(self.orch.home_dir), *argv])
+            return code, json.loads(buf.getvalue())
+
+        repo = _create_python_repo(self.tmp_path / "cli_refactor_repo")
+        os.environ["MOCK_CODEX_SCENARIO"] = "plan_challenge_valid"
+
+        code, init_out = run_cli(["init", "--name", "CLI refactor test", "--repo", str(repo)])
+        self.assertEqual(code, 0)
+        tid = init_out["task"]["task_id"]
+
+        code, _ = run_cli(["plan", "--task-id", tid, "--plan-text", PLAN_PY])
+        self.assertEqual(code, 0)
+
+        # Builder submits valid plan_challenge -> exit 2 with next_action=plan_challenge_review
+        code, rr0 = run_cli(["run-round", "--task-id", tid])
+        self.assertEqual(code, 2)
+        self.assertEqual(rr0["next_action"], "plan_challenge_review")
+
+        # `codex-dev checkpoints` lists pre_replan checkpoint
+        code, cp_out = run_cli(["checkpoints", "--task-id", tid])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(cp_out["checkpoints"]), 1)
+        self.assertEqual(cp_out["checkpoints"][0]["stage"], "pre_replan")
+
+        # `codex-dev replan --decision accept --rollback-to base`
+        code, rp_out = run_cli(
+            [
+                "replan",
+                "--task-id",
+                tid,
+                "--decision",
+                "accept",
+                "--reason",
+                "Updated PLAN v2 via CLI",
+                "--rollback-to",
+                "base",
+                "--plan-text",
+                PLAN_PY + "\n<!-- v2 -->\n",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(rp_out["contract"]["plan_version"], 2)
+
+        # Next run-round passes verification and creates post_replan checkpoint
+        code, rr1 = run_cli(["run-round", "--task-id", tid])
+        self.assertEqual(code, 0)
+        self.assertEqual(rr1["next_action"], "review_required")
+
+        # `codex-dev diff --from-ref base --summary-only` works
+        code, diff_out = run_cli(["diff", "--task-id", tid, "--from-ref", "base", "--summary-only"])
+        self.assertEqual(code, 0)
+        self.assertIn("calc.py", diff_out["all_changed_files"])
+
+        # `codex-dev review --verdict approve` completes with clean worktree
+        code, rev_out = run_cli(["review", "--task-id", tid, "--verdict", "approve", "--summary", "LGTM"])
+        self.assertEqual(code, 0)
+        self.assertEqual(rev_out["next_action"], "completed")
+        self.assertTrue(rev_out["worktree_clean"])
+
+        # `codex-dev deliver` returns read-only completed summary
+        code, deliv_out = run_cli(["deliver", "--task-id", tid])
+        self.assertEqual(code, 0)
+        self.assertTrue(deliv_out["completed"])
+        self.assertFalse(deliv_out["requires_confirmation"])
+
+        # `codex-dev rollback --to base` works deterministically
+        code, rb_out = run_cli(["rollback", "--task-id", tid, "--to", "base", "--reason", "CLI rollback check"])
+        self.assertEqual(code, 0)
+        self.assertTrue(rb_out["clean"])
 
 
 if __name__ == "__main__":
