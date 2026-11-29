@@ -61,7 +61,7 @@ You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Bui
    - `## Goal`
    - `## Environment Requirements`
    - `## Target Files` (explicit expected files/directories in backticks)
-   - `## Implementation Plan`
+   - `## Implementation Plan` (list independently reversible units in dependency order, such as data, service, and API layers with their tests)
    - `## Acceptance Criteria` (concrete, verifiable checklist items)
    - `## Builder Checks` (sandbox-safe offline checks executed verbatim inside `workspace-write`)
    - `## Verification Commands` (authoritative host-level full test, build, lint, typecheck commands)
@@ -79,6 +79,8 @@ Run one deterministic Pre-Prepare → Execute → Checkpoint → Post-Tidy → V
 ```bash
 codex-dev run-round --task-id <task_id>
 ```
+During Build, the framework commits each intermediate unit as `build_unit` and continues the Builder automatically. The final unit is committed as `post_build` before host verification. Use `codex-dev checkpoints` to find a layer by its summary.
+
 Check the returned JSON `next_action`:
 - `review_required` → Proceed to **Step 4 (Code Review)**.
 - `plan_challenge_review` → Builder submitted an evidence-backed `plan_challenge` (any uncommitted edits were saved in a `pre_replan` checkpoint). Inspect `PLAN_CHALLENGE.json` / `codex-dev status` and decide as Planner:

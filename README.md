@@ -57,7 +57,7 @@ Because `codex-dev` stores global task metadata, isolated Git worktrees, and run
 - **Immutable Sandbox Boundary (`workspace-write`)**: Codex CLI always runs in an isolated Git worktree (`~/.codex-dev/worktrees/<task_id>`) with `-s workspace-write` and `approval_policy="never"`. Downgrading to `danger-full-access` is rejected, and permissions (`network_access`, `builder_add_dirs`, `builder_isolation`) never expand on retries.
 - **Strict Per-Task Builder Isolation (`builder_isolation: "strict"`, default)**: Before launching `codex exec` or `codex exec ... resume <SESSION_ID>`, the Orchestrator provisions a per-task isolated `CODEX_HOME` at `~/.codex-dev/tasks/<task_id>/codex_home` (symlinking `auth.json` read-only and seeding a local copy of `models_cache.json` without modifying `~/.codex/`) and disables third-party plugins, apps, hooks, skill search, and notifications so resumable sessions stay strictly isolated per task.
 - **5 Execution Modes & Context Management**:
-  - **Build** (`new`): Full locked `PLAN.md` v1.
+  - **Build** starts with the full locked plan. For a layered change, the Builder finishes each unit (for example, data, service, then API) before starting the next. Each intermediate `build_unit` checkpoint resumes the build automatically. The last unit uses `post_build`, then host verification runs on the cumulative changes. A single-unit build needs one commit.
   - **Verification Repair** (`resume` for R1–R2, `new` + model escalation on R3+): Deterministic Verifier feedback without LLM involvement; R1 keeps same model & effort for prompt cache reuse, R2 keeps same model & escalates effort, R3+ falls back to fresh session + model escalation (with automatic fresh-session fallback if resume fails at startup).
   - **Review Repair** (`new`): Fresh session without full `PLAN.md` or prior history; injects slim contract constraints (`Target Files`, `Out of Scope`, `Builder Checks`, acceptance criteria), Reviewer's targeted feedback, and lightweight checkpoint/file pointers.
   - **Replan** (`new`): Triggered by evidence-backed `plan_challenge` approved by Planner (`codex-dev replan --decision accept`), with optional deterministic rollback (`git reset --hard` + `git clean -fd`) and versioned `PLAN.v<N>.md` / `contract.v<N>.json` + retained work summary.
@@ -127,8 +127,8 @@ In **any** Git repository open in Antigravity:
   ```text
   /codex-dev Stop the current task
   ```
-- Confirm delivery commit:
-  After review passes (`COMPLETED`), Antigravity presents the diff summary, branch, and worktree path. Confirm in chat to commit on the isolated branch (`codex-dev/<task_id>`). No automatic `commit`, `push`, or `merge` is ever performed.
+- Roll back a build unit:
+  Run `codex-dev checkpoints --task-id <id>` and find the last unit to keep by its summary. For example, if `cp-002` contains the service layer, `codex-dev rollback --task-id <id> --to cp-002` keeps the data and service commits and discards later work on the task branch. Run `codex-dev run-round --task-id <id>` to rebuild the remaining unit and verify the new tip.
 
 ## Model Policy Configuration
 
