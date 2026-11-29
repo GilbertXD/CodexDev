@@ -51,6 +51,19 @@ interface ReviewItem {
   timestamp?: string;
 }
 
+interface CheckpointItem {
+  checkpoint_id?: string;
+  commit_sha?: string;
+  stage?: string;
+  execution_mode?: string;
+  plan_version?: number;
+  summary?: string;
+  verification_status?: string;
+  review_status?: string;
+  status?: string;
+  created_at?: string;
+}
+
 interface MonitorSnapshot {
   source_home?: string;
   fetched_at?: string;
@@ -62,6 +75,8 @@ interface MonitorSnapshot {
   events?: EventItem[];
   verification?: Record<string, unknown> | null;
   reviews?: ReviewItem[];
+  checkpoints?: CheckpointItem[];
+  plan_challenge?: Record<string, unknown> | null;
   revision?: string;
 }
 
@@ -265,6 +280,19 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
   const maxRepairs = Math.max(1, Number(state.max_repair_rounds ?? 3));
   const envRetryCount = Number(state.env_retry_count ?? 0);
   const maxEnvRetries = Math.max(0, Number(state.max_env_retries ?? 1));
+  const quotas = (state.quotas || {}) as Record<string, unknown>;
+  const verifyRepCount = Number(quotas.verify_repair_count ?? 0);
+  const maxVerifyRep = Number(quotas.max_verify_repairs ?? maxRepairs);
+  const reviewRepCount = Number(quotas.review_repair_count ?? 0);
+  const maxReviewRep = Number(quotas.max_review_repairs ?? 3);
+  const replanCount = Number(quotas.replan_count ?? 0);
+  const maxReplan = Number(quotas.max_replan_rounds ?? 2);
+  const retryCount = Number(quotas.retry_count ?? envRetryCount);
+  const executionMode = String(state.execution_mode || "build").toUpperCase();
+  const sessionStrategy = String(state.session_strategy || "new").toUpperCase();
+  const planVersion = Number(state.plan_version ?? 1);
+  const checkpoints: CheckpointItem[] = Array.isArray(snapshot.checkpoints) ? snapshot.checkpoints : [];
+  const activeCheckpoints = checkpoints.filter((c) => c.status !== "rolled_back");
 
   const verSummary = (state.verification_summary || null) as Record<string, unknown> | null;
   const verFull = (snapshot.verification || null) as Record<string, unknown> | null;
@@ -461,6 +489,35 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
         </div>`
       : `<p class="muted-placeholder">Working tree has no changes relative to base commit.</p>`;
 
+  const checkpointsHtml =
+    checkpoints.length > 0
+      ? `<div class="check-list">
+          ${[...checkpoints]
+            .reverse()
+            .slice(0, 12)
+            .map((cp) => {
+              const rolledBack = cp.status === "rolled_back";
+              const verSt = String(cp.verification_status || "unverified").toUpperCase();
+              const glyphClass = rolledBack ? "is-fail" : verSt === "PASSED" ? "is-pass" : "";
+              const glyph = rolledBack ? "↩" : verSt === "PASSED" ? "✓" : "•";
+              const shaShort = String(cp.commit_sha || "").slice(0, 8);
+              return `
+                <div class="check-row">
+                  <div class="check-left">
+                    <span class="glyph-box ${glyphClass}">${glyph}</span>
+                    <div class="check-info">
+                      <div class="check-name">${esc(cp.checkpoint_id || "cp")} · ${esc(cp.stage || "")} · v${esc(cp.plan_version ?? 1)}</div>
+                      <div class="check-cmd" title="${esc(cp.summary || "")}">${esc(cp.summary || "")}</div>
+                    </div>
+                  </div>
+                  <div class="check-right">${esc(shaShort)} · ${esc(rolledBack ? "ROLLED BACK" : verSt)}</div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`
+      : `<p class="muted-placeholder">No framework checkpoints created yet.</p>`;
+
   const orderedEvents = [...events].reverse().slice(0, 40);
   const eventsHtml =
     orderedEvents.length > 0
@@ -503,7 +560,7 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
         <div class="meta-cell">
           <div class="meta-label">Phase &amp; Agent</div>
           <div class="meta-value${agentChanged ? " handoff-enter" : ""}" title="${esc(currentAgent)}">${esc(currentAgent)}</div>
-          <div class="meta-sub">STAGE · ${esc(currentPhase)}</div>
+          <div class="meta-sub">${esc(currentPhase)} · ${esc(executionMode)} (${esc(sessionStrategy)}) · PLAN v${esc(planVersion)}</div>
         </div>
         <div class="meta-cell">
           <div class="meta-label">Builder Model</div>
@@ -536,7 +593,7 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
       </div>
       <div class="pipeline">${stageHtml}</div>
       <div class="repair-row">
-        <span class="repair-label">REPAIR ROUNDS · ${repairRound} / ${maxRepairs}${envRetryCount > 0 ? ` · ENV RETRY ${envRetryCount} / ${maxEnvRetries}` : ""}</span>
+        <span class="repair-label">VERIFY ${verifyRepCount}/${maxVerifyRep} · REVIEW ${reviewRepCount}/${maxReviewRep} · REPLAN ${replanCount}/${maxReplan}${retryCount > 0 ? ` · RETRY ${retryCount}` : ""}</span>
         <div class="repair-pips" aria-label="Repair rounds ${repairRound} of ${maxRepairs}">${pipsHtml}</div>
       </div>
     </section>
@@ -595,6 +652,14 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
         <span class="section-meta">${latestReview ? `ROUND ${esc(latestReview.round ?? 0)}` : "PENDING"}</span>
       </div>
       ${reviewHtml}
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <span class="section-title">Checkpoints</span>
+        <span class="section-meta">${activeCheckpoints.length} ACTIVE / ${checkpoints.length} TOTAL</span>
+      </div>
+      ${checkpointsHtml}
     </section>
 
     <section class="section">

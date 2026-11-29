@@ -41,6 +41,8 @@ export interface MonitorSnapshot {
   result: Record<string, unknown> | null;
   environment_report: Record<string, unknown> | null;
   reviews: Array<Record<string, unknown>>;
+  checkpoints: Array<Record<string, unknown>>;
+  plan_challenge: Record<string, unknown> | null;
   revision: string;
 }
 
@@ -230,6 +232,8 @@ export function readMonitorSnapshot(requestedTaskId?: string, eventsLimit = 80):
   let result: Record<string, unknown> | null = null;
   let environmentReport: Record<string, unknown> | null = null;
   let reviews: Array<Record<string, unknown>> = [];
+  let checkpoints: Array<Record<string, unknown>> = [];
+  let planChallenge: Record<string, unknown> | null = null;
   let revision = `empty:${tasks.length}`;
 
   if (selectedTaskId) {
@@ -241,12 +245,15 @@ export function readMonitorSnapshot(requestedTaskId?: string, eventsLimit = 80):
     result = safeReadJson<Record<string, unknown> | null>(join(tdir, "RESULT.json"), null);
     environmentReport = safeReadJson<Record<string, unknown> | null>(join(tdir, "ENVIRONMENT_REPORT.json"), null);
     reviews = safeReadJson<Array<Record<string, unknown>>>(join(tdir, "reviews.json"), []);
+    checkpoints = safeReadJson<Array<Record<string, unknown>>>(join(tdir, "checkpoints.json"), []);
+    planChallenge = safeReadJson<Record<string, unknown> | null>(join(tdir, "PLAN_CHALLENGE.json"), null);
     revision = [
       selectedTaskId,
       String(state?.updated_at || ""),
       String(events.length),
       String(events.length > 0 ? events[events.length - 1]?.seq ?? "" : ""),
       String(Math.floor(safeMtime(join(tdir, "events.jsonl")))),
+      String(checkpoints.length),
       String(tasks.length),
     ].join("|");
   }
@@ -264,6 +271,8 @@ export function readMonitorSnapshot(requestedTaskId?: string, eventsLimit = 80):
     result,
     environment_report: environmentReport,
     reviews,
+    checkpoints,
+    plan_challenge: planChallenge,
     revision,
   };
 }
@@ -284,13 +293,20 @@ export function formatPlainTextSummary(snapshot: MonitorSnapshot): string {
   const rev = (s.latest_review || null) as Record<string, unknown> | null;
   const tok = (s.token_usage || {}) as Record<string, unknown>;
 
+  const quotas = (s.quotas || {}) as Record<string, unknown>;
+  const cpSum = (s.checkpoints_summary || {}) as Record<string, unknown>;
+  const execMode = String(s.execution_mode || "build");
+  const sessStrategy = String(s.session_strategy || "new");
+  const planVer = Number(s.plan_version ?? 1);
+
   const lines = [
     `Codex Dev Monitor — ${String(t.name || snapshot.selected_task_id)}`,
     `Task ID: ${snapshot.selected_task_id}`,
-    `Status: ${String(s.status)} | Phase: ${String(s.current_phase)} | Agent: ${String(s.current_agent)}`,
-    `Branch: ${String(t.branch || "-")} | Worktree: ${String(t.worktree_path || "-")}`,
+    `Status: ${String(s.status)} | Phase: ${String(s.current_phase)} | Mode: ${execMode} (${sessStrategy}) | Plan: v${planVer}`,
+    `Agent: ${String(s.current_agent)} | Branch: ${String(t.branch || "-")} | Worktree: ${String(t.worktree_path || "-")}`,
     `Builder Model: ${String(mp.current_model || "-")} (${String(mp.mode || "auto")}${mp.locked ? ", locked" : ""}${mp.current_reasoning_effort || mp.reasoning_effort ? `, effort=${String(mp.current_reasoning_effort || mp.reasoning_effort)}${mp.effort_locked ? " locked" : ""}` : ""})`,
-    `Repair Round: ${String(s.repair_round ?? 0)} / ${String(s.max_repair_rounds ?? 3)} | Env Retry: ${String(s.env_retry_count ?? 0)} / ${String(s.max_env_retries ?? 1)}`,
+    `Quotas: verify_repair=${String(quotas.verify_repair_count ?? s.repair_round ?? 0)}/${String(quotas.max_verify_repairs ?? s.max_repair_rounds ?? 4)}, review_repair=${String(quotas.review_repair_count ?? 0)}/${String(quotas.max_review_repairs ?? 3)}, replan=${String(quotas.replan_count ?? 0)}/${String(quotas.max_replan_rounds ?? 2)}, retry=${String(quotas.retry_count ?? s.env_retry_count ?? 0)}`,
+    `Checkpoints: active=${String(cpSum.active_count ?? snapshot.checkpoints.length)} (latest=${String(cpSum.latest_checkpoint_id || "-")}, verified=${String(cpSum.verified_count ?? 0)})`,
     `Diff: ${String(diff.files_changed_count ?? 0)} files (+${String(diff.total_insertions ?? 0)} / -${String(diff.total_deletions ?? 0)})`,
   ];
 

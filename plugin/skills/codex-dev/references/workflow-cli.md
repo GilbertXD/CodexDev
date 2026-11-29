@@ -10,19 +10,25 @@ All commands output structured JSON to stdout.
 
 ## Task Lifecycle
 
-- `codex-dev init --name <title> --repo <path> [--description <text>] [--complexity low|medium|high] [--model-mode auto|manual] [--model <id>] [--lock-model] [--reasoning-effort low|medium|high|xhigh] [--lock-effort] [--max-repair-rounds 3] [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>]`
-- `codex-dev plan [--task-id <id>] (--plan-file <path|-> | --plan-text <md>) [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>] [--target-file <path>] [--allow-replan]`
-- `codex-dev prepare [--task-id <id>] [--prepare-cmd <cmd>] [--timeout <sec>]` — Run pre-Builder host environment & dependency preparation (unblocks `dependency_prepare_failure` / `environment_failure` once resolved without consuming code repair rounds).
-- `codex-dev execute [--task-id <id>] [--model <id>] [--reasoning-effort low|medium|high|xhigh] [--timeout <sec>] [--idle-timeout <sec>] [--escalate]` — Enforce pre-Builder readiness gate and host-side fail-fast upstream connectivity preflight, then run Codex CLI inside the immutable `workspace-write` sandbox (includes max 1 non-escalating environment retry on permission/dependency/environment errors, and early abort on consecutive upstream transport errors).
-- `codex-dev verify [--task-id <id>] [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>] [--skip-prepare] [--timeout <sec>] [--from-failed]` — Run post-Builder dependency tidy (e.g. `go mod tidy`) and authoritative host-level independent verification.
-- `codex-dev run-round [--task-id <id>] [--model <id>] [--reasoning-effort low|medium|high|xhigh] [--codex-timeout <sec>] [--codex-idle-timeout <sec>] [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>] [--skip-prepare] [--verify-timeout <sec>]` — Run full deterministic Pre-Prepare -> Execute -> Post-Tidy -> Verify cycle.
-- `codex-dev review [--task-id <id>] --verdict <approve|request_changes|block> --summary <text> [--issue <item>]... [--ack-warning <note>]... [--evidence <path_or_note>]... [--feedback <text>]`
+- `codex-dev init --name <title> --repo <path> [--description <text>] [--complexity low|medium|high] [--model-mode auto|manual] [--model <id>] [--lock-model] [--reasoning-effort low|medium|high|xhigh] [--lock-effort] [--max-verify-repairs 4] [--max-review-repairs 3] [--max-replan-rounds 2] [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>]`
+- `codex-dev plan [--task-id <id>] (--plan-file <path|-> | --plan-text <md>) [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>] [--target-file <path>] [--allow-replan]` — Lock versioned `PLAN.v<N>.md` and `contract.v<N>.json` (also updating canonical `PLAN.md` / `contract.json`).
+- `codex-dev prepare [--task-id <id>] [--prepare-cmd <cmd>] [--timeout <sec>]` — Run pre-Builder host environment & dependency preparation (commits initial `post_prepare` checkpoint when baseline artifacts change; unblocks `dependency_prepare_failure` / `environment_failure` without consuming repair/replan quotas).
+- `codex-dev execute [--task-id <id>] [--model <id>] [--reasoning-effort low|medium|high|xhigh] [--timeout <sec>] [--idle-timeout <sec>] [--escalate]` — Route execution across the 5 modes (`build`, `verify_repair`, `review_repair`, `replan`, `retry`) inside the immutable `workspace-write` sandbox with per-task `CODEX_HOME`, explicit `SESSION_ID` resume where applicable, and automatic stage-level checkpoint commit on clean exit.
+- `codex-dev verify [--task-id <id>] [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>] [--skip-prepare] [--timeout <sec>] [--from-failed]` — Run post-Builder dependency tidy and authoritative host-level verification; updates checkpoint verification status in `checkpoints.json`.
+- `codex-dev run-round [--task-id <id>] [--model <id>] [--reasoning-effort low|medium|high|xhigh] [--codex-timeout <sec>] [--codex-idle-timeout <sec>] [--verify-cmd <cmd>] [--verify-env KEY=VAL] [--prepare-cmd <cmd>] [--skip-prepare] [--verify-timeout <sec>]` — Run full deterministic Pre-Prepare -> Execute -> Checkpoint -> Post-Tidy -> Verify cycle.
+- `codex-dev review [--task-id <id>] --verdict <approve|request_changes|block> --summary <text> [--issue <item>]... [--ack-warning <note>]... [--evidence <path_or_note>]... [--feedback <text>]` — Approve immediately finalizes a clean committed worktree (`COMPLETED`, no manual delivery gate); `request_changes` schedules a fresh-session slim-context Review Repair.
 
-## Inspection, Control & Delivery
+## Checkpoints, Rollback & Replan
 
-- `codex-dev status [--task-id <id>] [--events-limit 50]` — Full read-only state snapshot (including `environment_report` and `preflight_report` when blocked).
+- `codex-dev checkpoints [--task-id <id>]` — Inspect `checkpoints.json` ledger, current HEAD, clean status, and versioned PLAN history.
+- `codex-dev rollback [--task-id <id>] --to <cp-XXX|sha|base> [--reason <text>]` — Deterministically roll back the isolated worktree (`git reset --hard` + `git clean -fd`, preserving gitignored dependency caches) and mark invalidated checkpoints.
+- `codex-dev replan [--task-id <id>] --decision <accept|reject> [--reason <text>] [--plan-file <path|->] [--rollback-to <cp-XXX|sha|base>] [--fresh-session]` — Record Planner's verdict on a Builder `plan_challenge`.
+
+## Inspection & Control
+
+- `codex-dev status [--task-id <id>] [--events-limit 50]` — Full read-only snapshot (state, quotas, active session, checkpoints, plan versions, verification, reviews, plan challenge, environment/preflight reports).
 - `codex-dev list [--limit 20]` — List recent tasks across all repositories.
-- `codex-dev diff [--task-id <id>] [--summary-only]` — Full Git diff + untracked files in worktree.
+- `codex-dev diff [--task-id <id>] [--summary-only] [--from-ref <cp-XXX|sha|base>]` — Inspect cumulative worktree diff or delta relative to a checkpoint.
 - `codex-dev cancel [--task-id <id>] [--reason <text>]` — Safely terminate active Builder process and mark task `BLOCKED` (`cancelled`).
 - `codex-dev recover [--task-id <id>]` — Recover a task interrupted by unexpected process termination.
-- `codex-dev deliver [--task-id <id>] [--confirm-commit --commit-message <msg>]` — Inspect delivery summary; commits inside worktree branch ONLY with `--confirm-commit`.
+- `codex-dev deliver [--task-id <id>]` — Read-only completion and isolated branch summary (manual delivery confirmation gate has been removed).

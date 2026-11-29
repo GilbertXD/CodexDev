@@ -7,14 +7,15 @@ User (Antigravity Chat: /codex-dev)
    │
    ▼
 Antigravity (Architect & Reviewer)
-   ├── Writes immutable PLAN.md contract
+   ├── Locks versioned immutable PLAN.v<N>.md contract
    ├── Invokes deterministic Python Orchestrator (`codex-dev`)
    │      ├── Creates isolated Git Worktree (`~/.codex-dev/worktrees/<id>`)
-   │      ├── Runs non-interactive `codex exec` (Builder, `-s workspace-write`)
-   │      ├── Streams JSONL events, tracks models & token usage
+   │      ├── Manages fine-grained stage checkpoints & controlled rollback (`checkpoints.json`)
+   │      ├── Routes 5 execution modes (Build / Verify Repair / Review Repair / Replan / Retry)
+   │      ├── Runs `codex exec` & explicit `SESSION_ID` `resume` (double-locked `workspace-write`)
    │      └── Runs stack-agnostic Independent Verification & Integrity Audit
-   ├── Performs Semantic Code Review (up to 3 auto-repair rounds)
-   └── Delivers & commits ONLY after explicit user confirmation in chat
+   ├── Evaluates Builder `plan_challenge` verdicts (Replan or reject)
+   └── Performs Semantic Code Review (Approval guarantees a clean committed worktree)
    │
    ▼ (read-only)
 Codex Dev Monitor (MCP App Side Panel · Minimal Monochrome)
@@ -24,10 +25,10 @@ Codex Dev Monitor (MCP App Side Panel · Minimal Monochrome)
 
 | Layer | Component | Responsibility |
 | :--- | :--- | :--- |
-| **Control & Architecture** | Antigravity (`/codex-dev` Skill) | Only control surface; writes immutable `PLAN.md`, decides model policy, performs semantic Code Review, confirms delivery with user. |
-| **Builder** | Codex CLI (`codex exec`) | Executes plans non-interactively in an isolated Git Worktree with `-s workspace-write`, `--json`, and `--output-schema`. |
-| **Orchestrator** | Python (`src/codex_dev/`, `~/.local/bin/codex-dev`) | 9-state deterministic state machine (`CREATED`, `PLANNED`, `EXECUTING`, `VERIFYING`, `REVIEWING`, `REVISING`, `COMPLETED`, `BLOCKED`, `FAILED`), atomic persistence, writer locks, independent verification, and diff/contract auditing. |
-| **Monitor UI** | MCP App (`mcp-app/`, `codex-dev_monitor`) | Strictly read-only Antigravity `aux_pane` & `global` side panel (`@modelcontextprotocol/ext-apps`) in Minimal Monochrome theme with live refresh. |
+| **Control & Architecture** | Antigravity (`/codex-dev` Skill) | Only control surface; authors versioned `PLAN.md`, decides model policy, evaluates `plan_challenge` / rollback decisions, and performs semantic Code Review. |
+| **Builder** | Codex CLI (`codex exec` / `resume`) | Executes plans non-interactively in an isolated Git Worktree with double-locked `-s workspace-write`, per-task `CODEX_HOME`, `--json`, and `--output-schema`. |
+| **Orchestrator** | Python (`src/codex_dev/`, `~/.local/bin/codex-dev`) | 9-state deterministic state machine, 5-mode execution router, stage-level checkpoint & rollback engine, separated quotas (`verify_repair`, `review_repair`, `replan`, `retry`), independent verification, and diff/contract auditing. |
+| **Monitor UI** | MCP App (`mcp-app/`, `codex-dev_monitor`) | Strictly read-only Antigravity `aux_pane` & `global` side panel (`@modelcontextprotocol/ext-apps`) showing execution mode, session strategy, plan version, quotas, and checkpoint timeline. |
 
 ## Installation
 
@@ -54,7 +55,14 @@ Because `codex-dev` stores global task metadata, isolated Git worktrees, and run
 ### Builder Isolation, Environment Preparation & Exception Handling
 
 - **Immutable Sandbox Boundary (`workspace-write`)**: Codex CLI always runs in an isolated Git worktree (`~/.codex-dev/worktrees/<task_id>`) with `-s workspace-write` and `approval_policy="never"`. Downgrading to `danger-full-access` is rejected, and permissions (`network_access`, `builder_add_dirs`, `builder_isolation`) never expand on retries.
-- **Strict Builder Isolation (`builder_isolation: "strict"`, default)**: Before launching `codex exec`, the Orchestrator provisions an isolated `CODEX_HOME` at `~/.codex-dev/codex_home` (symlinking `auth.json` read-only and seeding a local copy of `models_cache.json` without modifying `~/.codex/`) and disables third-party plugins, apps, hooks, skill search, and notifications.
+- **Strict Per-Task Builder Isolation (`builder_isolation: "strict"`, default)**: Before launching `codex exec` or `codex exec ... resume <SESSION_ID>`, the Orchestrator provisions a per-task isolated `CODEX_HOME` at `~/.codex-dev/tasks/<task_id>/codex_home` (symlinking `auth.json` read-only and seeding a local copy of `models_cache.json` without modifying `~/.codex/`) and disables third-party plugins, apps, hooks, skill search, and notifications so resumable sessions stay strictly isolated per task.
+- **5 Execution Modes & Context Management**:
+  - **Build** (`new`): Full locked `PLAN.md` v1.
+  - **Verification Repair** (`resume` for R1–R2, `new` + model escalation on R3+): Deterministic Verifier feedback without LLM involvement; R1 keeps same model & effort for prompt cache reuse, R2 keeps same model & escalates effort, R3+ falls back to fresh session + model escalation (with automatic fresh-session fallback if resume fails at startup).
+  - **Review Repair** (`new`): Fresh session without full `PLAN.md` or prior history; injects slim contract constraints (`Target Files`, `Out of Scope`, `Builder Checks`, acceptance criteria), Reviewer's targeted feedback, and lightweight checkpoint/file pointers.
+  - **Replan** (`new`): Triggered by evidence-backed `plan_challenge` approved by Planner (`codex-dev replan --decision accept`), with optional deterministic rollback (`git reset --hard` + `git clean -fd`) and versioned `PLAN.v<N>.md` / `contract.v<N>.json` + retained work summary.
+  - **Retry** (`new` or `resume` by failure state): Handles environment, network, dependency, permission, and transient/partial interruptions without expanding permissions or consuming Repair/Replan quotas.
+- **Framework-Managed Checkpoints & Clean Worktree Completion**: Framework commits stage-level checkpoints (`post_prepare`, `post_build`, `post_verify_repair`, `post_review_repair`, `pre_replan`, etc.) strictly on `codex-dev/<task_id>` with `checkpoints.json` tracking `plan_version`, verification status, and review status. Upon Review approval (`COMPLETED`), the isolated worktree is guaranteed clean and committed (manual delivery confirmation gate removed; never auto-pushed or auto-merged to `main`).
 - **Pre-Builder Environment Preparation & Post-Builder Tidy**: Antigravity inspects toolchains and dependencies from `PLAN.md` (`## Environment Requirements`) and prepares dependencies on the host before starting Builder (`codex-dev prepare` / `run-round` pre-gate). If preparation fails, Builder is never launched. Post-execution dependency tidy (such as `go mod tidy` when `go.mod` changes) is retained before host verification.
 - **Fail-Fast Upstream Connectivity Preflight (`builder.preflight_connectivity: true`, default)**: Before every Builder launch (initial round, retries, and repair rounds), the Orchestrator performs a host-side TCP/TLS (or proxy) reachability check (`builder.preflight_timeout_sec: 5`, target auto-resolved from `builder.preflight_url` / `OPENAI_BASE_URL` / `https://chatgpt.com`) without relaxing Builder's sandbox (`network_access: false`). If unreachable — or if Codex CLI emits consecutive upstream transport errors (`builder.max_consecutive_transport_errors: 5`) with zero model progress — the run fails fast into `BLOCKED` (`upstream_connectivity_failure`, `PREFLIGHT_REPORT.json`) while preserving `env_prepared`, `repair_round`, `env_retry_count`, and current model/effort.
 - **Verbatim Builder Checks vs Host Verify**: `## Builder Checks` run verbatim inside `workspace-write` (no hidden test-skipping rewrites), while full integration/socket/DB suites execute on the host in `## Verification Commands`.
