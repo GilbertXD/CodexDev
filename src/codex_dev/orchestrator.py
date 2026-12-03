@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import os
 import signal
 import time
 from pathlib import Path
 from typing import Any
 
+from .builder_loop import (
+    BuilderSessionRunner,
+    RoundContext,
+    SandboxBoundary,
+    create_checkpoint_locked,
+    sync_diff_stats,
+)
 from .checkpoints import (
-    append_checkpoint,
     get_latest_active_checkpoint,
     load_checkpoints,
     mark_checkpoints_rolled_back,
@@ -22,12 +27,10 @@ from .checkpoints import (
     update_checkpoint_verification,
 )
 from .codex_runner import (
-    CodexRunOutcome,
     check_upstream_connectivity,
     classify_environment_exception,
     resolve_builder_writable_dirs,
     resolve_preflight_target_url,
-    run_codex_exec,
 )
 from .config import (
     ensure_default_global_config,
@@ -43,13 +46,6 @@ from .contract import (
     verify_contract_integrity,
 )
 from .feedback import (
-    BUILD_CHECKPOINT_INSTRUCTIONS,
-    build_build_prompt,
-    build_replan_prompt,
-    build_retry_prompt,
-    build_review_repair_prompt,
-    build_verify_repair_prompt,
-    format_checkpoint_pointer,
     format_env_retry_feedback,
     format_execution_invariant_feedback,
     format_invalid_challenge_feedback,
@@ -99,7 +95,6 @@ from .state import (
 from .verifier import parse_env_assignments, run_dependency_prepare, run_independent_verification
 from .worktree import (
     commit_worktree_changes,
-    create_checkpoint_commit,
     create_isolated_worktree,
     get_head_commit,
     inspect_delta_changes,
@@ -118,71 +113,6 @@ def _pid_alive(pid: int) -> bool:
         return True
     except (ProcessLookupError, PermissionError, OSError):
         return False
-
-
-def _merge_token_totals(current: dict[str, Any] | None, delta: dict[str, Any] | None) -> dict[str, Any] | None:
-    if delta is None:
-        return current
-    base = dict(
-        current
-        or {
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "available": True,
-            "source": delta.get("source") or "codex_jsonl",
-            "rounds_with_usage": 0,
-            "rounds_missing_usage": 0,
-            "partial": False,
-            "estimated_missing_tokens": 0,
-        }
-    )
-    base.update(
-        {
-            "input_tokens": int(base.get("input_tokens", 0)) + int(delta.get("input_tokens", 0)),
-            "cached_input_tokens": int(base.get("cached_input_tokens", 0)) + int(delta.get("cached_input_tokens", 0)),
-            "output_tokens": int(base.get("output_tokens", 0)) + int(delta.get("output_tokens", 0)),
-            "total_tokens": int(base.get("total_tokens", 0)) + int(delta.get("total_tokens", 0)),
-            "available": True,
-            "source": delta.get("source") or base.get("source") or "codex_jsonl",
-        }
-    )
-    return base
-
-
-def _record_attempt_token_accounting(
-    current: dict[str, Any] | None,
-    *,
-    exact_usage: dict[str, Any] | None,
-    estimated_usage: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Finalize per-attempt token completeness metadata without polluting exact totals."""
-    tok = dict(
-        current
-        or {
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "available": False,
-            "source": None,
-        }
-    )
-    tok.setdefault("rounds_with_usage", 0)
-    tok.setdefault("rounds_missing_usage", 0)
-    tok.setdefault("partial", False)
-    tok.setdefault("estimated_missing_tokens", 0)
-    if exact_usage is not None:
-        tok["rounds_with_usage"] = int(tok["rounds_with_usage"]) + 1
-    else:
-        tok["rounds_missing_usage"] = int(tok["rounds_missing_usage"]) + 1
-        tok["partial"] = True
-        if isinstance(estimated_usage, dict):
-            tok["estimated_missing_tokens"] = int(tok["estimated_missing_tokens"]) + int(
-                estimated_usage.get("total_tokens", 0)
-            )
-    return tok
 
 
 def _validate_plan_challenge(structured_result: dict[str, Any] | None) -> tuple[bool, dict[str, Any] | None, str]:
@@ -370,107 +300,6 @@ class Orchestrator:
         )
         saved_policy = update_global_model_policy_file(self.home_dir, updates)
         return {"ok": True, "saved_policy": saved_policy, **self.list_models(allow_auto_refresh=False)}
-
-    def _sync_diff_stats(self, state: dict[str, Any], worktree_path: Path, base_commit: str) -> dict[str, Any] | None:
-        try:
-            diff_info = inspect_worktree_changes(worktree_path, base_commit, include_diff=False)
-            state["diff_stats"] = {
-                "files_changed_count": diff_info["files_changed_count"],
-                "total_insertions": diff_info["total_insertions"],
-                "total_deletions": diff_info["total_deletions"],
-                "added": diff_info["added"],
-                "modified": diff_info["modified"],
-                "deleted": diff_info["deleted"],
-                "renamed": diff_info["renamed"],
-                "untracked": diff_info["untracked"],
-                "files": diff_info["files"],
-            }
-            return diff_info
-        except Exception:
-            return None
-
-    def _create_checkpoint_locked(
-        self,
-        tid: str,
-        tdir: Path,
-        worktree_path: Path,
-        state: dict[str, Any],
-        *,
-        stage: str,
-        execution_mode: str,
-        summary: str,
-        verification_status: str = "unverified",
-        review_status: str = "pending",
-    ) -> dict[str, Any] | None:
-        """Create a deterministic Git checkpoint commit in the isolated worktree and record it in checkpoints.json."""
-        existing = load_checkpoints(tdir)
-        next_cp_id = f"cp-{len(existing) + 1:03d}"
-        plan_version = int(state.get("plan_version") or 1)
-        round_num = int(state.get("repair_round", 0))
-        attempt_num = int(state.get("execution_attempts", 0))
-        commit_subject = f"codex-dev({next_cp_id}/{stage}): {summary.strip()[:120]}"
-        commit_res = create_checkpoint_commit(
-            worktree_path,
-            commit_subject,
-            trailers={
-                "Codex-Dev-Task": tid,
-                "Codex-Dev-Checkpoint": next_cp_id,
-                "Codex-Dev-Stage": stage,
-                "Codex-Dev-Mode": execution_mode,
-                "Codex-Dev-Plan-Version": f"v{plan_version}",
-                "Codex-Dev-Round": str(round_num),
-            },
-        )
-        if not commit_res.get("committed"):
-            return None
-
-        entry = append_checkpoint(
-            tdir,
-            checkpoint_id=next_cp_id,
-            commit_sha=str(commit_res["commit"]),
-            parent_sha=str(commit_res["parent"]),
-            stage=stage,
-            execution_mode=execution_mode,
-            plan_version=plan_version,
-            plan_sha256=state.get("contract_sha256"),
-            round_num=round_num,
-            attempt=attempt_num,
-            summary=summary.strip()[:300],
-            files_changed=list(commit_res.get("files_changed") or []),
-            verification_status=verification_status,
-            review_status=review_status,
-        )
-        all_cps = load_checkpoints(tdir)
-        state["checkpoints_summary"] = summarize_checkpoints(all_cps)
-        self.store.append_event(
-            tid,
-            phase=state.get("current_phase") or "execute",
-            agent="Orchestrator (Checkpoint)",
-            event_type="checkpoint_created",
-            message=(
-                f"Created checkpoint {entry['checkpoint_id']} ({str(entry['commit_sha'])[:10]}, "
-                f"stage={stage}, mode={execution_mode}, plan=v{plan_version}, "
-                f"{len(entry['files_changed'])} file(s))"
-            ),
-            details={
-                "checkpoint_id": entry["checkpoint_id"],
-                "commit_sha": entry["commit_sha"],
-                "stage": stage,
-                "execution_mode": execution_mode,
-                "plan_version": plan_version,
-                "verification_status": verification_status,
-                "files_changed": entry["files_changed"][:30],
-            },
-        )
-        self.store.append_execution_log(
-            tid,
-            f"Checkpoint Created — `{entry['checkpoint_id']}` ({stage})",
-            f"- Commit: `{entry['commit_sha']}` (parent `{str(entry['parent_sha'])[:12]}`)\n"
-            f"- Mode: `{execution_mode}` | Plan: `v{plan_version}` | Verify: `{verification_status}`\n"
-            f"- Summary: {entry['summary']}\n"
-            f"- Files ({len(entry['files_changed'])}): {', '.join(f'`{f}`' for f in entry['files_changed'][:20]) or '(none)'}\n",
-        )
-        return entry
 
     def init_task(
         self,
@@ -759,7 +588,7 @@ class Orchestrator:
                 state["verify_repair_streak"] = 0
                 state["replan_reason"] = replan_reason
                 checkpoints = load_checkpoints(tdir)
-                wt_diff = self._sync_diff_stats(state, Path(meta["worktree_path"]), meta["base_commit"])
+                wt_diff = sync_diff_stats(state, Path(meta["worktree_path"]), meta["base_commit"])
                 state["retained_work_summary"] = format_retained_work_summary(checkpoints, wt_diff)
             else:
                 state["next_execution_mode"] = EXECUTION_MODE_BUILD
@@ -927,7 +756,8 @@ class Orchestrator:
         # On initial pre-Builder prepare (before any Builder execution attempt), capture prepare outputs
         # as a clean `post_prepare` checkpoint so Builder's delta is cleanly measured relative to HEAD.
         if int(state.get("execution_attempts", 0)) == 0 and not is_worktree_clean(worktree_path):
-            cp = self._create_checkpoint_locked(
+            cp = create_checkpoint_locked(
+                self.store,
                 tid,
                 tdir,
                 worktree_path,
@@ -1053,6 +883,13 @@ class Orchestrator:
             locked_extra_add_dirs = list(locked_raw.get("extra_add_dirs") or [])
             locked_isolation = str(locked_raw.get("builder_isolation") or "strict")
             _, _, locked_writable_dirs = resolve_builder_writable_dirs(tdir, worktree_path, locked_extra_add_dirs)
+            sandbox = SandboxBoundary(
+                mode=sandbox_mode,
+                network_access=locked_network_access,
+                extra_add_dirs=tuple(d for d in locked_extra_add_dirs if isinstance(d, str)),
+                writable_dirs=tuple(locked_writable_dirs),
+                isolation=locked_isolation,
+            )
             public_boundary = {
                 "sandbox_mode": sandbox_mode,
                 "network_access": locked_network_access,
@@ -1217,10 +1054,8 @@ class Orchestrator:
             plan_text = plan_path.read_text(encoding="utf-8")
             contract_doc = read_json(tdir / "contract.json") or {}
             plan_version = int(contract_doc.get("plan_version") or contract_doc.get("version") or state.get("plan_version") or 1)
-            builder_checks = list(contract_doc.get("builder_checks") or [])
-            target_files = list(contract_doc.get("target_files") or [])
-            out_of_scope = list(contract_doc.get("out_of_scope") or [])
-            acceptance_criteria = list(contract_doc.get("acceptance_criteria") or [])
+            for key in ("builder_checks", "target_files", "out_of_scope", "acceptance_criteria"):
+                contract_doc[key] = list(contract_doc.get(key) or [])
             feedback_path = tdir / "FEEDBACK.md"
             feedback_text = feedback_path.read_text(encoding="utf-8") if feedback_path.is_file() else ""
             checkpoints_before = load_checkpoints(tdir)
@@ -1236,370 +1071,34 @@ class Orchestrator:
             codex_bin = str(cfg.get("codex_binary") or "codex")
             active_grace_sec = int(cfg.get("codex_active_grace_sec", 300))
 
-            def _live_usage_cb(usage: dict[str, Any]) -> None:
-                state["token_usage"] = _merge_token_totals(state.get("token_usage"), usage)
-                self.store.save_state(tid, state)
+            context = RoundContext(
+                store=self.store,
+                task_id=tid,
+                task_dir=tdir,
+                worktree_path=worktree_path,
+                meta=meta,
+                state=state,
+                quotas=quotas,
+                config=cfg,
+                builder_config=builder_cfg,
+                builder_env=builder_env_cfg,
+                sandbox=sandbox,
+                contract=contract_doc,
+                exec_plan=exec_plan,
+                repair_round=repair_round,
+                plan_version=plan_version,
+                plan_text=plan_text,
+                feedback_text=feedback_text,
+                checkpoints_before=checkpoints_before,
+                pre_round_head=pre_round_head,
+                codex_binary=codex_bin,
+                timeout_sec=eff_timeout,
+                idle_timeout_sec=eff_idle_timeout,
+                active_grace_sec=active_grace_sec,
+            )
+            runner = BuilderSessionRunner(context)
 
-            def _compose_prompts(
-                *,
-                mode: str,
-                is_resume: bool,
-                env_retry_feedback: str | None = None,
-                eff_retry_kind: str = "environment",
-            ) -> tuple[str, str | None]:
-                """Return (primary_prompt, fallback_new_session_prompt)."""
-                if mode == EXECUTION_MODE_RETRY:
-                    retry_file = (
-                        tdir / "PROTOCOL_RETRY_CONTEXT.md"
-                        if eff_retry_kind == "protocol"
-                        else tdir / "ENV_RETRY_CONTEXT.md"
-                    )
-                    ctx = (
-                        env_retry_feedback
-                        or (
-                            retry_file.read_text(encoding="utf-8")
-                            if retry_file.is_file()
-                            else ""
-                        )
-                        or feedback_text
-                        or "Previous attempt was interrupted before completion. Continue cleanly within the locked sandbox."
-                    )
-                    prim = build_retry_prompt(
-                        task_name=meta["name"],
-                        retry_context=ctx,
-                        worktree_path=worktree_path,
-                        is_resume=is_resume,
-                        retry_kind=eff_retry_kind,
-                        plan_text=None if is_resume else plan_text,
-                        plan_version=plan_version,
-                        feedback_text=feedback_text if (not is_resume and repair_round > 0 and eff_retry_kind == "environment") else None,
-                        writable_dirs=locked_writable_dirs,
-                        builder_checks=builder_checks or None,
-                        builder_network_access=locked_network_access,
-                    )
-                    fb = (
-                        build_retry_prompt(
-                            task_name=meta["name"],
-                            retry_context=ctx,
-                            worktree_path=worktree_path,
-                            is_resume=False,
-                            retry_kind=eff_retry_kind,
-                            plan_text=plan_text,
-                            plan_version=plan_version,
-                            feedback_text=feedback_text if repair_round > 0 else None,
-                            writable_dirs=locked_writable_dirs,
-                            builder_checks=builder_checks or None,
-                            builder_network_access=locked_network_access,
-                        )
-                        if is_resume
-                        else None
-                    )
-                    return prim, fb
-
-                if mode == EXECUTION_MODE_VERIFY_REPAIR:
-                    cp_ptr = format_checkpoint_pointer(checkpoints_before, meta["base_commit"])
-                    prim = build_verify_repair_prompt(
-                        task_name=meta["name"],
-                        verification_feedback=feedback_text or "Independent verification failed. Inspect and fix all failures.",
-                        repair_round=repair_round,
-                        worktree_path=worktree_path,
-                        is_resume=is_resume,
-                        plan_text=None if is_resume else plan_text,
-                        plan_version=plan_version,
-                        writable_dirs=locked_writable_dirs,
-                        builder_checks=builder_checks or None,
-                        builder_network_access=locked_network_access,
-                        checkpoint_summary=cp_ptr,
-                    )
-                    fb = (
-                        build_verify_repair_prompt(
-                            task_name=meta["name"],
-                            verification_feedback=feedback_text or "Independent verification failed. Inspect and fix all failures.",
-                            repair_round=repair_round,
-                            worktree_path=worktree_path,
-                            is_resume=False,
-                            plan_text=plan_text,
-                            plan_version=plan_version,
-                            writable_dirs=locked_writable_dirs,
-                            builder_checks=builder_checks or None,
-                            builder_network_access=locked_network_access,
-                            checkpoint_summary=cp_ptr,
-                        )
-                        if is_resume
-                        else None
-                    )
-                    return prim, fb
-
-                if mode == EXECUTION_MODE_REVIEW_REPAIR:
-                    cur_files = [
-                        str(f["path"])
-                        for f in (state.get("diff_stats") or {}).get("files", [])
-                        if isinstance(f, dict) and f.get("path")
-                    ]
-                    prim = build_review_repair_prompt(
-                        task_name=meta["name"],
-                        review_feedback=feedback_text or "Address all requested code review changes.",
-                        repair_round=repair_round,
-                        worktree_path=worktree_path,
-                        writable_dirs=locked_writable_dirs,
-                        builder_network_access=locked_network_access,
-                        target_files=target_files or None,
-                        out_of_scope=out_of_scope or None,
-                        acceptance_criteria=acceptance_criteria or None,
-                        builder_checks=builder_checks or None,
-                        checkpoint_pointer=format_checkpoint_pointer(checkpoints_before, meta["base_commit"]),
-                        changed_files=cur_files or None,
-                        plan_file_path=plan_path,
-                    )
-                    return prim, None
-
-                if mode == EXECUTION_MODE_REPLAN:
-                    retained = str(state.get("retained_work_summary") or "").strip()
-                    if not retained:
-                        wt_diff = inspect_worktree_changes(worktree_path, meta["base_commit"], include_diff=False)
-                        retained = format_retained_work_summary(checkpoints_before, wt_diff)
-                    prim = build_replan_prompt(
-                        task_name=meta["name"],
-                        plan_text=plan_text,
-                        plan_version=plan_version,
-                        worktree_path=worktree_path,
-                        retained_summary=retained,
-                        replan_reason=state.get("replan_reason"),
-                        writable_dirs=locked_writable_dirs,
-                        builder_checks=builder_checks or None,
-                        builder_network_access=locked_network_access,
-                    )
-                    return prim, None
-
-                # Default: BUILD mode
-                prim = build_build_prompt(
-                    task_name=meta["name"],
-                    plan_text=plan_text,
-                    plan_version=plan_version,
-                    worktree_path=worktree_path,
-                    writable_dirs=locked_writable_dirs,
-                    builder_checks=builder_checks or None,
-                    builder_network_access=locked_network_access,
-                    rebuttal_note=state.get("rebuttal_note"),
-                )
-                latest = get_latest_active_checkpoint(checkpoints_before)
-                if latest and latest["stage"] == "build_unit":
-                    prim += "\nContinue from the retained build units:\n" + format_retained_work_summary(
-                        checkpoints_before, state.get("diff_stats"),
-                    )
-                return prim, None
-
-            def _run_single_builder_attempt(
-                *,
-                attempt_mode: str,
-                attempt_resume_id: str | None,
-                primary_prompt: str,
-                fb_prompt: str | None,
-                attempt_timeout: int,
-                remaining_extensions: int,
-                is_env_retry: bool,
-                is_protocol_retry: bool = False,
-            ) -> CodexRunOutcome:
-                attempt_num = int(state.get("execution_attempts", 0)) + 1
-                state["execution_attempts"] = attempt_num
-                self.store.save_state(tid, state)
-
-                att_outcome = run_codex_exec(
-                    store=self.store,
-                    task_id=tid,
-                    worktree_path=worktree_path,
-                    codex_binary=codex_bin,
-                    model=selection.model,
-                    sandbox_mode=sandbox_mode,
-                    reasoning_effort=selection.reasoning_effort,
-                    prompt=primary_prompt,
-                    timeout_sec=attempt_timeout,
-                    repair_round=repair_round,
-                    attempt=attempt_num,
-                    idle_timeout_sec=eff_idle_timeout,
-                    post_turn_grace_sec=float(cfg.get("codex_post_turn_grace_sec", 4)),
-                    active_grace_sec=active_grace_sec,
-                    active_grace_window_sec=int(cfg.get("codex_active_grace_window_sec", 60)),
-                    max_active_extensions=remaining_extensions,
-                    builder_env=builder_env_cfg,
-                    builder_add_dirs=locked_extra_add_dirs or None,
-                    builder_isolation=locked_isolation,
-                    builder_network_access=locked_network_access,
-                    max_consecutive_transport_errors=int(builder_cfg.get("max_consecutive_transport_errors", 5)),
-                    execution_mode=attempt_mode,
-                    resume_session_id=attempt_resume_id,
-                    fallback_prompt=fb_prompt,
-                    on_token_usage=_live_usage_cb,
-                )
-
-                state["session_strategy"] = att_outcome.session_strategy
-                if att_outcome.thread_id:
-                    prev_sess = state.get("active_session") if isinstance(state.get("active_session"), dict) else {}
-                    same_tid = prev_sess.get("thread_id") == att_outcome.thread_id
-                    state["active_session"] = {
-                        "thread_id": att_outcome.thread_id,
-                        "model": selection.model,
-                        "reasoning_effort": selection.reasoning_effort,
-                        "plan_version": plan_version,
-                        "mode": attempt_mode,
-                        "turns": (int(prev_sess.get("turns", 0)) + 1) if same_tid else 1,
-                        "updated_at": utc_now(),
-                    }
-
-                state["token_usage"] = _record_attempt_token_accounting(
-                    state.get("token_usage"),
-                    exact_usage=att_outcome.token_usage,
-                    estimated_usage=att_outcome.estimated_token_usage,
-                )
-
-                if is_env_retry:
-                    history_entry = make_model_history_entry(
-                        round_num=repair_round,
-                        role="builder",
-                        model_name=selection.model,
-                        mode=selection.mode,
-                        reason=(
-                            f"Environment retry {state.get('env_retry_count', 1)}/{state.get('max_env_retries', 1)} "
-                            f"retaining model '{selection.model}' and effort '{selection.reasoning_effort}' (no escalation, permissions unchanged)."
-                        ),
-                        token_usage=att_outcome.token_usage,
-                        execution_mode=EXECUTION_MODE_RETRY,
-                        session_strategy=att_outcome.session_strategy,
-                        thread_id=att_outcome.thread_id,
-                    )
-                    history_entry["locked"] = selection.locked
-                    history_entry["reasoning_effort"] = selection.reasoning_effort
-                    history_entry["env_retry"] = True
-                    history_entry["protocol_retry"] = False
-                elif is_protocol_retry:
-                    history_entry = make_model_history_entry(
-                        round_num=repair_round,
-                        role="builder",
-                        model_name=selection.model,
-                        mode=selection.mode,
-                        reason=(
-                            f"Protocol retry {state.get('protocol_retry_count', 1)}/{state.get('max_protocol_retries', 1)} "
-                            f"after invalid_builder_result, retaining model '{selection.model}' and effort '{selection.reasoning_effort}' "
-                            "(no escalation, repair quotas preserved)."
-                        ),
-                        token_usage=att_outcome.token_usage,
-                        execution_mode=EXECUTION_MODE_RETRY,
-                        session_strategy=att_outcome.session_strategy,
-                        thread_id=att_outcome.thread_id,
-                    )
-                    history_entry["locked"] = selection.locked
-                    history_entry["reasoning_effort"] = selection.reasoning_effort
-                    history_entry["env_retry"] = False
-                    history_entry["protocol_retry"] = True
-                else:
-                    history_entry = make_model_history_entry(
-                        round_num=repair_round,
-                        role="builder",
-                        selection=selection,
-                        token_usage=att_outcome.token_usage,
-                        execution_mode=attempt_mode,
-                        session_strategy=att_outcome.session_strategy,
-                        thread_id=att_outcome.thread_id,
-                    )
-                    history_entry["env_retry"] = False
-                    history_entry["protocol_retry"] = False
-                history_entry["attempt"] = attempt_num
-                if att_outcome.token_usage is None and att_outcome.estimated_token_usage is not None:
-                    history_entry["estimated_token_usage"] = att_outcome.estimated_token_usage
-                state.setdefault("model_history", []).append(history_entry)
-
-                self._sync_diff_stats(state, worktree_path, meta["base_commit"])
-
-                retry_tag = (
-                    " [Environment Retry]"
-                    if is_env_retry
-                    else (" [Protocol Retry]" if is_protocol_retry else "")
-                )
-                self.store.append_execution_log(
-                    tid,
-                    f"Builder Round {repair_round} Attempt {attempt_num}{retry_tag} ({attempt_mode}/{att_outcome.session_strategy} · {selection.model})",
-                    f"- Mode: `{attempt_mode}` | Session: `{att_outcome.session_strategy}`"
-                    + (f" (`{att_outcome.thread_id}`)" if att_outcome.thread_id else "")
-                    + "\n"
-                    f"- Exit code: `{att_outcome.exit_code}` | Duration: `{att_outcome.duration_sec}s` "
-                    f"(timeout={attempt_timeout}s, idle_timeout={eff_idle_timeout}s)\n"
-                    f"- Sandbox: `{sandbox_mode}` (network_access=`{locked_network_access}`)\n"
-                    f"- Timed out: `{att_outcome.timed_out}` ({att_outcome.timeout_reason or 'n/a'}) | Cancelled: `{att_outcome.cancelled}`\n"
-                    f"- JSONL log: `{att_outcome.raw_jsonl_path}`\n"
-                    f"- Selection rationale: {history_entry['reason']}\n"
-                    f"- Token usage: `{att_outcome.token_usage or 'unavailable'}`\n"
-                    f"- Summary: {(att_outcome.structured_result or {}).get('summary') or att_outcome.error_message or 'N/A'}\n",
-                )
-                return att_outcome
-
-            def _run_builder(
-                *,
-                attempt_mode: str,
-                attempt_resume_id: str | None,
-                env_retry_feedback: str | None = None,
-                is_env_retry: bool = False,
-                is_protocol_retry: bool = False,
-                eff_retry_kind: str = "environment",
-            ) -> CodexRunOutcome:
-                prompt, fallback = _compose_prompts(
-                    mode=attempt_mode, is_resume=bool(attempt_resume_id),
-                    env_retry_feedback=env_retry_feedback, eff_retry_kind=eff_retry_kind,
-                )
-                if state.get("build_in_progress") and attempt_mode == EXECUTION_MODE_RETRY:
-                    prompt += "\n" + BUILD_CHECKPOINT_INSTRUCTIONS
-                    if fallback:
-                        fallback += "\n" + BUILD_CHECKPOINT_INSTRUCTIONS
-
-                deadline = time.monotonic() + eff_timeout
-                attempt_timeout = eff_timeout
-                remaining_extensions = int(cfg.get("codex_max_active_extensions", 2))
-                while True:
-                    outcome = _run_single_builder_attempt(
-                        attempt_mode=attempt_mode, attempt_resume_id=attempt_resume_id,
-                        primary_prompt=prompt, fb_prompt=fallback,
-                        attempt_timeout=attempt_timeout, remaining_extensions=remaining_extensions,
-                        is_env_retry=is_env_retry,
-                        is_protocol_retry=is_protocol_retry,
-                    )
-                    result = outcome.structured_result or {}
-                    if not outcome.ok or result.get("status") != "build_checkpoint":
-                        return outcome
-                    summary = str(result.get("summary") or "").strip()
-                    if not state.get("build_in_progress") or not summary or result.get("error_type") != "none":
-                        return outcome
-                    checkpoint = self._create_checkpoint_locked(
-                        tid, tdir, worktree_path, state, stage="build_unit",
-                        execution_mode=attempt_mode, summary=summary,
-                    )
-                    if checkpoint is None:
-                        return outcome
-
-                    deadline += outcome.active_extensions_used * active_grace_sec
-                    remaining_extensions -= outcome.active_extensions_used
-                    attempt_timeout = math.ceil(deadline - time.monotonic())
-                    if attempt_timeout <= 0:
-                        outcome.ok = False
-                        outcome.timed_out = True
-                        outcome.timeout_reason = "wall_clock"
-                        outcome.failure_category = "timeout"
-                        outcome.error_message = "Build time budget exhausted after saving " + checkpoint["checkpoint_id"]
-                        return outcome
-                    attempt_mode = EXECUTION_MODE_BUILD
-                    attempt_resume_id = outcome.thread_id
-                    is_env_retry = False
-                    is_protocol_retry = False
-                    full_prompt, _ = _compose_prompts(mode=attempt_mode, is_resume=False)
-                    continuation = (
-                        f"Checkpoint {checkpoint['checkpoint_id']} saved: {summary}. "
-                        "Inspect the retained worktree and continue with the next unfinished PLAN unit. "
-                        + BUILD_CHECKPOINT_INSTRUCTIONS
-                    )
-                    if attempt_resume_id:
-                        prompt, fallback = continuation, full_prompt + "\n" + continuation
-                    else:
-                        prompt, fallback = full_prompt + "\n" + continuation, None
-
-            outcome = _run_builder(
+            outcome = runner.run(
                 attempt_mode=exec_plan.execution_mode,
                 attempt_resume_id=exec_plan.resume_session_id,
                 is_env_retry=False,
@@ -1720,7 +1219,7 @@ class Orchestrator:
                             "first_validation": first_validation,
                         },
                     )
-                    outcome = _run_builder(
+                    outcome = runner.run(
                         attempt_mode=EXECUTION_MODE_RETRY,
                         attempt_resume_id=outcome.thread_id,
                         env_retry_feedback=proto_fb,
@@ -1916,7 +1415,7 @@ class Orchestrator:
                         },
                     )
 
-                    outcome = _run_builder(
+                    outcome = runner.run(
                         attempt_mode=EXECUTION_MODE_RETRY,
                         attempt_resume_id=None,
                         env_retry_feedback=env_fb,
@@ -2114,7 +1613,8 @@ class Orchestrator:
                     }
 
                 # Valid plan_challenge: preserve any uncommitted work as a `pre_replan` checkpoint before Planner decides
-                pre_replan_cp = self._create_checkpoint_locked(
+                pre_replan_cp = create_checkpoint_locked(
+                    self.store,
                     tid,
                     tdir,
                     worktree_path,
@@ -2202,7 +1702,7 @@ class Orchestrator:
                         inv_category,
                         inv_reason,
                         structured_result=outcome.structured_result,
-                        target_files=target_files,
+                        target_files=contract_doc["target_files"],
                         repair_round=next_round,
                     )
                     atomic_write_text(tdir / "FEEDBACK.md", fb_text)
@@ -2292,7 +1792,8 @@ class Orchestrator:
             state["build_in_progress"] = False
             cp_stage = _stage_for_mode(exec_plan.execution_mode)
             cp_summary = str((outcome.structured_result or {}).get("summary") or f"Builder {exec_plan.execution_mode} round {repair_round}").strip()
-            cp_entry = self._create_checkpoint_locked(
+            cp_entry = create_checkpoint_locked(
+                self.store,
                 tid,
                 tdir,
                 worktree_path,
@@ -2303,7 +1804,7 @@ class Orchestrator:
                 verification_status="unverified",
                 review_status="pending",
             )
-            self._sync_diff_stats(state, worktree_path, meta["base_commit"])
+            sync_diff_stats(state, worktree_path, meta["base_commit"])
 
             self.store.transition(
                 tid,
@@ -2506,7 +2007,8 @@ class Orchestrator:
                             "state": state,
                         }
                     if not is_worktree_clean(worktree_path):
-                        self._create_checkpoint_locked(
+                        create_checkpoint_locked(
+                            self.store,
                             tid,
                             tdir,
                             worktree_path,
@@ -2520,7 +2022,8 @@ class Orchestrator:
 
             # If verify was invoked directly (e.g. --from-failed after timeout) with uncommitted edits, snapshot first
             if not is_worktree_clean(worktree_path):
-                self._create_checkpoint_locked(
+                create_checkpoint_locked(
+                    self.store,
                     tid,
                     tdir,
                     worktree_path,
@@ -2972,7 +2475,8 @@ class Orchestrator:
             if verdict_norm == "approve":
                 # Guarantee clean worktree on completion (no manual delivery commit gate needed)
                 if not is_worktree_clean(worktree_path):
-                    self._create_checkpoint_locked(
+                    create_checkpoint_locked(
+                        self.store,
                         tid,
                         tdir,
                         worktree_path,
@@ -3172,7 +2676,7 @@ class Orchestrator:
             state["checkpoints_summary"] = summarize_checkpoints(all_cps)
             state["active_session"] = None
             state["verify_repair_streak"] = 0
-            self._sync_diff_stats(state, wt, meta["base_commit"])
+            sync_diff_stats(state, wt, meta["base_commit"])
             affected_ids = {target_cp_id, *rolled_back_ids}
             rewound_build = any(
                 cp["stage"] == "build_unit" and cp["checkpoint_id"] in affected_ids
@@ -3405,7 +2909,7 @@ class Orchestrator:
             )
             plan_ver = int(contract["plan_version"])
             all_cps = load_checkpoints(tdir)
-            wt_diff = self._sync_diff_stats(state, wt, meta["base_commit"])
+            wt_diff = sync_diff_stats(state, wt, meta["base_commit"])
             retained_summary = format_retained_work_summary(all_cps, wt_diff, rollback_note=rollback_note)
             atomic_write_text(tdir / "RETAINED_WORK.md", retained_summary + "\n")
 
