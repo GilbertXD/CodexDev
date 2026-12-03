@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,222 @@ def normalize_target_path(raw: str) -> str:
         tok = tok[2:]
     tok = tok.lstrip("/")
     return tok
+
+
+def _normalize_scope_pattern(raw: str) -> str:
+    """Normalize a scope path or glob pattern while preserving trailing '/' directory markers."""
+    tok = raw.strip().strip("`'\"")
+    while tok.startswith("./"):
+        tok = tok[2:]
+    tok = tok.lstrip("/")
+    return tok
+
+
+def _parse_bool_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _parse_bullet_scope_meta(meta_text: str) -> dict[str, Any]:
+    """Parse `[id=core; paths=core/,test_core.py; depends_on=shared; always_run=true]` bullet metadata."""
+    out: dict[str, Any] = {}
+    for segment in meta_text.split(";"):
+        part = segment.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if key in {"id", "name"} and val:
+            out["id"] = val
+        elif key == "kind" and val:
+            out["kind"] = val
+        elif key in {"paths", "path", "scope", "scopes"}:
+            out["paths"] = [
+                _normalize_scope_pattern(p)
+                for p in re.split(r"[,]", val)
+                if _normalize_scope_pattern(p)
+            ]
+        elif key in {"depends_on", "depends", "deps"}:
+            out["depends_on"] = [d.strip() for d in re.split(r"[,]", val) if d.strip()]
+        elif key in {"always_run", "always"}:
+            out["always_run"] = _parse_bool_flag(val)
+    return out
+
+
+def _parse_verification_section(
+    sections: dict[str, list[str]],
+) -> tuple[list[str], list[dict[str, Any]], list[str], str | None]:
+    """Parse `## Verification Commands` supporting plain bullets, annotated bullets, and fenced JSON specs."""
+    verify_keys = ("verification", "verify", "test command", "验证命令", "测试命令")
+    verify_commands: list[str] = []
+    verify_specs: list[dict[str, Any]] = []
+    global_paths: list[str] = []
+    parse_error: str | None = None
+    seen_commands: set[str] = set()
+    used_ids: set[str] = set()
+
+    def _unique_id(candidate: str | None, idx: int) -> str:
+        base = (candidate or "").strip() or f"check-{idx}"
+        if base not in used_ids:
+            used_ids.add(base)
+            return base
+        n = 2
+        while f"{base}-{n}" in used_ids:
+            n += 1
+        uid = f"{base}-{n}"
+        used_ids.add(uid)
+        return uid
+
+    def _add_spec(
+        cmd: str,
+        *,
+        spec_id: str | None = None,
+        kind: str = "custom",
+        paths: list[str] | None = None,
+        depends_on: list[str] | None = None,
+        always_run: bool = False,
+        scope_declared: bool = False,
+    ) -> None:
+        cleaned = cmd.strip()
+        if not cleaned or cleaned in seen_commands:
+            return
+        seen_commands.add(cleaned)
+        verify_commands.append(cleaned)
+        uid = _unique_id(spec_id, len(verify_specs) + 1)
+        norm_paths = list(dict.fromkeys(_normalize_scope_pattern(p) for p in (paths or []) if _normalize_scope_pattern(p)))
+        norm_deps = list(dict.fromkeys(str(d).strip() for d in (depends_on or []) if str(d).strip()))
+        verify_specs.append(
+            {
+                "id": uid,
+                "name": uid,
+                "command": cleaned,
+                "kind": (kind or "custom").strip() or "custom",
+                "paths": norm_paths,
+                "depends_on": norm_deps,
+                "always_run": bool(always_run),
+                "scope_declared": bool(scope_declared),
+            }
+        )
+
+    for heading, lines in sections.items():
+        if not any(k in heading for k in verify_keys):
+            continue
+        in_fence = False
+        fence_lang = ""
+        fence_buf: list[str] = []
+        for raw in lines:
+            s = raw.strip()
+            if s.startswith("```"):
+                if not in_fence:
+                    in_fence = True
+                    fence_lang = s[3:].strip().lower()
+                    fence_buf = []
+                else:
+                    in_fence = False
+                    if fence_lang in {"json", "jsonc"}:
+                        block_text = "\n".join(fence_buf).strip()
+                        if block_text:
+                            try:
+                                parsed_block = json.loads(block_text)
+                            except json.JSONDecodeError as exc:
+                                parse_error = f"Invalid JSON in Verification Commands block: {exc}"
+                            else:
+                                raw_checks: list[Any] = []
+                                if isinstance(parsed_block, dict):
+                                    raw_gp = parsed_block.get("global_paths") or []
+                                    if isinstance(raw_gp, list):
+                                        for gp in raw_gp:
+                                            if isinstance(gp, str):
+                                                np = _normalize_scope_pattern(gp)
+                                                if np and np not in global_paths:
+                                                    global_paths.append(np)
+                                    if isinstance(parsed_block.get("checks"), list):
+                                        raw_checks = parsed_block["checks"]
+                                    else:
+                                        parse_error = "JSON Verification Commands object must include a 'checks' array."
+                                elif isinstance(parsed_block, list):
+                                    raw_checks = parsed_block
+                                else:
+                                    parse_error = "JSON Verification Commands block must be an object or array."
+
+                                for item in raw_checks:
+                                    if not isinstance(item, dict):
+                                        parse_error = "Each item in JSON Verification Commands 'checks' must be an object."
+                                        continue
+                                    cmd_val = str(item.get("command") or "").strip()
+                                    if not cmd_val:
+                                        parse_error = "Verification check entry missing non-empty 'command'."
+                                        continue
+                                    raw_paths = item.get("paths")
+                                    raw_deps = item.get("depends_on")
+                                    has_paths = isinstance(raw_paths, list) and len(raw_paths) > 0
+                                    has_deps = isinstance(raw_deps, list) and len(raw_deps) > 0
+                                    always_flag = _parse_bool_flag(item.get("always_run", False))
+                                    declared = has_paths or has_deps or always_flag
+                                    _add_spec(
+                                        cmd_val,
+                                        spec_id=str(item.get("id") or item.get("name") or "").strip() or None,
+                                        kind=str(item.get("kind") or "custom"),
+                                        paths=[str(p) for p in raw_paths] if isinstance(raw_paths, list) else [],
+                                        depends_on=[str(d) for d in raw_deps] if isinstance(raw_deps, list) else [],
+                                        always_run=always_flag,
+                                        scope_declared=declared,
+                                    )
+                    fence_lang = ""
+                    fence_buf = []
+                continue
+
+            if in_fence:
+                fence_buf.append(raw)
+                continue
+
+            bm = re.match(r"^(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?(.+)$", s)
+            if not bm:
+                continue
+            item_text = bm.group(1).strip()
+            if not item_text:
+                continue
+
+            # Optional global paths bullet: `- global_paths: `pyproject.toml`, `shared/``
+            gp_match = re.match(r"^(?:global[_\s-]*paths)\s*:\s*(.+)$", item_text, re.IGNORECASE)
+            if gp_match:
+                gp_rest = gp_match.group(1)
+                bt_gp = re.findall(r"`([^`]+)`", gp_rest)
+                tokens = bt_gp if bt_gp else [t.strip() for t in gp_rest.split(",")]
+                for tok in tokens:
+                    np = _normalize_scope_pattern(tok)
+                    if np and np not in global_paths:
+                        global_paths.append(np)
+                continue
+
+            bt = re.findall(r"`([^`]+)`", item_text)
+            if bt:
+                cmd_str = bt[0].strip()
+                # Check for trailing bracket metadata `[id=...; paths=...; depends_on=...; always_run=true]`
+                after_cmd = item_text[item_text.find(f"`{bt[0]}`") + len(bt[0]) + 2 :].strip()
+                meta_match = re.search(r"\[([^\]]+)\]", after_cmd)
+                if meta_match:
+                    meta = _parse_bullet_scope_meta(meta_match.group(1))
+                    declared = bool(meta.get("paths") or meta.get("depends_on") or meta.get("always_run"))
+                    _add_spec(
+                        cmd_str,
+                        spec_id=meta.get("id"),
+                        kind=str(meta.get("kind") or "custom"),
+                        paths=meta.get("paths") or [],
+                        depends_on=meta.get("depends_on") or [],
+                        always_run=bool(meta.get("always_run", False)),
+                        scope_declared=declared,
+                    )
+                else:
+                    _add_spec(cmd_str, scope_declared=False)
+            else:
+                _add_spec(item_text, scope_declared=False)
+
+    return verify_commands, verify_specs, global_paths, parse_error
 
 
 def parse_plan_markdown(plan_text: str) -> dict[str, Any]:
@@ -74,16 +291,7 @@ def parse_plan_markdown(plan_text: str) -> dict[str, Any]:
             if "/" in tok or "." in tok:
                 target_files.append(tok)
 
-    verify_cmds_raw = collect_bullets(
-        ("verification", "verify", "test command", "验证命令", "测试命令")
-    )
-    verify_commands: list[str] = []
-    for item in verify_cmds_raw:
-        bt = re.findall(r"`([^`]+)`", item)
-        if bt:
-            verify_commands.append(bt[0].strip())
-        elif item:
-            verify_commands.append(item)
+    verify_commands, verify_specs, verify_global_paths, verify_specs_error = _parse_verification_section(sections)
 
     builder_checks_raw = collect_bullets(
         ("builder check", "sandbox check", "offline check", "沙箱检查", "构建检查")
@@ -128,6 +336,9 @@ def parse_plan_markdown(plan_text: str) -> dict[str, Any]:
         "acceptance_criteria": acceptance_criteria,
         "target_files": list(dict.fromkeys(target_files)),
         "verify_commands": list(dict.fromkeys(verify_commands)),
+        "verify_specs": verify_specs,
+        "verify_global_paths": verify_global_paths,
+        "verify_specs_error": verify_specs_error,
         "builder_checks": list(dict.fromkeys(builder_checks)),
         "prepare_commands": list(dict.fromkeys(prepare_commands)),
         "environment_requirements": list(dict.fromkeys(environment_requirements)),
@@ -180,6 +391,21 @@ def save_immutable_contract(
         if explicit_verify_commands is not None
         else parsed["verify_commands"]
     )
+    verify_specs = (
+        []
+        if explicit_verify_commands is not None
+        else parsed["verify_specs"]
+    )
+    verify_global_paths = (
+        []
+        if explicit_verify_commands is not None
+        else parsed["verify_global_paths"]
+    )
+    verify_specs_error = (
+        None
+        if explicit_verify_commands is not None
+        else parsed["verify_specs_error"]
+    )
     builder_checks = (
         list(explicit_builder_checks)
         if explicit_builder_checks is not None
@@ -208,6 +434,9 @@ def save_immutable_contract(
         "acceptance_criteria": parsed["acceptance_criteria"],
         "target_files": target_files,
         "verify_commands": verify_cmds,
+        "verify_specs": verify_specs,
+        "verify_global_paths": verify_global_paths,
+        "verify_specs_error": verify_specs_error,
         "builder_checks": builder_checks,
         "prepare_commands": prepare_cmds,
         "environment_requirements": parsed["environment_requirements"],

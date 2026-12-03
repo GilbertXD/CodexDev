@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -14,7 +15,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from .contract import verify_contract_integrity
+from .contract import normalize_target_path, verify_contract_integrity
 from .state import atomic_write_json, atomic_write_text, read_json, utc_now
 from .worktree import inspect_worktree_changes
 
@@ -504,19 +505,21 @@ def is_config_file(path: str) -> bool:
     return any(p.search(path) for p in CONFIG_FILE_PATTERNS)
 
 
-def _normalize_cmd_list(cmds: list[Any], default_kind: str = "custom", prefix: str = "check") -> list[dict[str, str]]:
-    out: list[dict[str, str]] = []
+def _normalize_cmd_list(cmds: list[Any], default_kind: str = "custom", prefix: str = "check") -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
     for idx, item in enumerate(cmds, 1):
         if isinstance(item, str) and item.strip():
             out.append({"name": f"{prefix}-{idx}", "command": item.strip(), "kind": default_kind})
         elif isinstance(item, dict) and isinstance(item.get("command"), str) and item["command"].strip():
-            out.append(
-                {
-                    "name": str(item.get("name") or f"{prefix}-{idx}"),
-                    "command": item["command"].strip(),
-                    "kind": str(item.get("kind") or default_kind),
-                }
-            )
+            entry: dict[str, Any] = {
+                "name": str(item.get("name") or item.get("id") or f"{prefix}-{idx}"),
+                "command": item["command"].strip(),
+                "kind": str(item.get("kind") or default_kind),
+            }
+            for opt_key in ("id", "paths", "depends_on", "always_run", "scope_declared"):
+                if opt_key in item:
+                    entry[opt_key] = item[opt_key]
+            out.append(entry)
     return out
 
 
@@ -998,7 +1001,7 @@ def apply_no_cache_verify_command(cmd: str) -> str:
     return s
 
 
-def _apply_no_cache_list(items: list[dict[str, str]], enabled: bool) -> list[dict[str, str]]:
+def _apply_no_cache_list(items: list[dict[str, Any]], enabled: bool) -> list[dict[str, Any]]:
     if not enabled:
         return items
     return [{**item, "command": apply_no_cache_verify_command(item["command"])} for item in items]
@@ -1009,12 +1012,12 @@ def detect_verification_commands(
     config: dict[str, Any],
     contract: dict[str, Any] | None = None,
     explicit_commands: list[str] | None = None,
-) -> tuple[str, list[dict[str, str]]]:
+) -> tuple[str, list[dict[str, Any]]]:
     """Resolve stack-agnostic verification commands in priority order.
 
     Priority:
       1. Explicit task-level commands (`--verify-cmd`)
-      2. Immutable PLAN.md contract verify_commands
+      2. Immutable PLAN.md contract verify_specs / verify_commands
       3. Repository / global config `verify.commands`
       4. Auto-detected stack commands (Node/TS, Python, Go, Rust, Makefile)
     """
@@ -1023,6 +1026,11 @@ def detect_verification_commands(
 
     if explicit_commands:
         return ("explicit", _apply_no_cache_list(_normalize_cmd_list(explicit_commands, default_kind="custom", prefix="check"), no_cache))
+
+    if contract and contract.get("verify_specs"):
+        norm = _normalize_cmd_list(contract["verify_specs"], default_kind="custom", prefix="check")
+        if norm:
+            return ("plan_contract", _apply_no_cache_list(norm, no_cache))
 
     if contract and contract.get("verify_commands"):
         norm = _normalize_cmd_list(contract["verify_commands"], default_kind="custom", prefix="check")
@@ -1230,6 +1238,342 @@ def audit_diff_integrity(
     }
 
 
+_GLOBAL_MANIFEST_BASENAMES = frozenset(
+    {
+        "go.mod",
+        "go.sum",
+        "cargo.toml",
+        "cargo.lock",
+        "makefile",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    }
+)
+
+
+def _path_matches_scope(fpath: str, pattern: str) -> bool:
+    """Return True if normalized file path `fpath` falls within declared scope `pattern`."""
+    norm_file = normalize_target_path(fpath)
+    norm_pat = normalize_target_path(pattern)
+    if not norm_file or not norm_pat:
+        return False
+    if any(ch in norm_pat for ch in ("*", "?", "[")):
+        if fnmatch.fnmatch(norm_file, norm_pat):
+            return True
+        if "/**/" in norm_pat and fnmatch.fnmatch(norm_file, norm_pat.replace("/**/", "/")):
+            return True
+        if norm_pat.startswith("**/") and fnmatch.fnmatch(norm_file, norm_pat[3:]):
+            return True
+        return False
+    if norm_pat.endswith("/"):
+        return norm_file.startswith(norm_pat)
+    return norm_file == norm_pat or norm_file.startswith(norm_pat + "/")
+
+
+def _is_global_impact_file(fpath: str, global_paths: list[str] | None = None) -> bool:
+    """Return True if modifying `fpath` has cross-cutting/global blast radius requiring full verification."""
+    norm = normalize_target_path(fpath)
+    if not norm:
+        return False
+    if is_config_file(norm):
+        return True
+    base = norm.rsplit("/", 1)[-1].lower()
+    if base in _GLOBAL_MANIFEST_BASENAMES:
+        return True
+    for gp in global_paths or []:
+        if _path_matches_scope(norm, gp):
+            return True
+    return False
+
+
+def select_incremental_verification_plan(
+    *,
+    commands: list[dict[str, Any]],
+    command_source: str,
+    incremental_enabled: bool,
+    delta_files: list[str] | None,
+    delta_base_checkpoint: dict[str, Any] | None,
+    previous_check_outcomes: dict[str, str] | None,
+    global_paths: list[str] | None = None,
+    contract_specs_error: str | None = None,
+    force_full: bool = False,
+) -> dict[str, Any]:
+    """Deterministically select Phase 1 incremental checks or conservatively fall back to full verification."""
+    all_names = [str(c["name"]) for c in commands]
+
+    def _full_fallback(reason: str) -> dict[str, Any]:
+        return {
+            "use_incremental": False,
+            "fallback_reason": reason,
+            "phase1_selected": list(all_names),
+            "phase1_omitted": [],
+            "reasons_by_name": {n: f"full_fallback:{reason}" for n in all_names},
+        }
+
+    if force_full:
+        return _full_fallback("explicit_or_initial_full_verify")
+    if not incremental_enabled:
+        return _full_fallback("incremental_disabled")
+    if command_source != "plan_contract":
+        return _full_fallback(f"command_source_{command_source}")
+    if contract_specs_error:
+        return _full_fallback(f"contract_specs_error:{contract_specs_error}")
+    if len(commands) <= 1:
+        return _full_fallback("single_or_zero_commands")
+    if delta_base_checkpoint is None:
+        return _full_fallback("no_prior_verified_checkpoint")
+    if delta_files is None:
+        return _full_fallback("delta_diff_unavailable")
+
+    norm_delta = [normalize_target_path(f) for f in delta_files if normalize_target_path(f)]
+    if not norm_delta:
+        return _full_fallback("empty_delta_files")
+
+    # Validate complete, unambiguous scope declarations across all commands
+    ids_seen: set[str] = set()
+    by_id: dict[str, dict[str, Any]] = {}
+    has_any_path_scope = False
+    for cmd in commands:
+        cid = str(cmd.get("name") or "").strip()
+        if not cid or cid in ids_seen:
+            return _full_fallback(f"invalid_check_id:{cid}")
+        if not bool(cmd.get("scope_declared", False)):
+            return _full_fallback(f"incomplete_scope_declaration:{cid}")
+        paths = [str(p) for p in (cmd.get("paths") or []) if str(p).strip()]
+        if paths:
+            has_any_path_scope = True
+        ids_seen.add(cid)
+        by_id[cid] = cmd
+
+    if not has_any_path_scope:
+        return _full_fallback("no_path_scoped_checks")
+
+    # Validate dependency graph references and build reverse dependency map (dep -> dependents)
+    reverse_deps: dict[str, list[str]] = {cid: [] for cid in by_id}
+    for cid, cmd in by_id.items():
+        for dep in cmd.get("depends_on") or []:
+            dep_id = str(dep).strip()
+            if dep_id not in by_id:
+                return _full_fallback(f"unknown_dependency_id:{cid}->{dep_id}")
+            if cid not in reverse_deps[dep_id]:
+                reverse_deps[dep_id].append(cid)
+
+    # Conservative blast-radius check: global/config files or unmapped changed files force full verification
+    direct_hits: dict[str, list[str]] = {}
+    for fpath in norm_delta:
+        if _is_global_impact_file(fpath, global_paths=global_paths):
+            return _full_fallback(f"global_or_config_file_changed:{fpath}")
+        matched_any = False
+        for cid, cmd in by_id.items():
+            for pat in cmd.get("paths") or []:
+                if _path_matches_scope(fpath, str(pat)):
+                    matched_any = True
+                    direct_hits.setdefault(cid, []).append(fpath)
+                    break
+        if not matched_any:
+            return _full_fallback(f"unmapped_changed_file:{fpath}")
+
+    # Compute transitive closure of indirect dependents for all directly impacted checks
+    indirect_reasons: dict[str, str] = {}
+    queue: list[tuple[str, str]] = [(src, src) for src in direct_hits]
+    visited: set[str] = set(direct_hits.keys())
+    while queue:
+        cur, root_src = queue.pop(0)
+        for dependent in reverse_deps.get(cur, []):
+            if dependent not in visited:
+                visited.add(dependent)
+                indirect_reasons[dependent] = f"transitive_dependency_of:{root_src}"
+                queue.append((dependent, root_src))
+
+    prev_outcomes = previous_check_outcomes or {}
+    phase1_selected: list[str] = []
+    phase1_omitted: list[str] = []
+    reasons_by_name: dict[str, str] = {}
+
+    for cmd in commands:
+        cid = str(cmd["name"])
+        reasons: list[str] = []
+        if prev_outcomes.get(cid) != "passed":
+            prev_st = prev_outcomes.get(cid) or "unverified"
+            reasons.append(f"previous_status:{prev_st}")
+        if bool(cmd.get("always_run", False)):
+            reasons.append("always_run")
+        if cid in direct_hits:
+            sample_files = ",".join(direct_hits[cid][:3])
+            reasons.append(f"matched_delta:{sample_files}")
+        if cid in indirect_reasons:
+            reasons.append(indirect_reasons[cid])
+
+        if reasons:
+            phase1_selected.append(cid)
+            reasons_by_name[cid] = "; ".join(reasons)
+        else:
+            phase1_omitted.append(cid)
+            reasons_by_name[cid] = f"omitted_unaffected_by_delta({len(norm_delta)} file(s))"
+
+    return {
+        "use_incremental": True,
+        "fallback_reason": None,
+        "phase1_selected": phase1_selected,
+        "phase1_omitted": phase1_omitted,
+        "reasons_by_name": reasons_by_name,
+    }
+
+
+def _execute_single_verify_check(
+    *,
+    item: dict[str, Any],
+    idx: int,
+    worktree_path: Path,
+    tmp_report_dir: Path,
+    verify_log_dir: Path,
+    verify_env: dict[str, str],
+    timeout_sec: int,
+    structured_reporting: bool,
+    selection_phase: str,
+    selection_reason: str,
+) -> tuple[dict[str, Any], list[dict[str, str]], bool]:
+    """Execute one verification command and return (check_entry, skipped_details, is_unobservable)."""
+    cmd_str = str(item["command"])
+    name = str(item["name"])
+    kind = str(item["kind"])
+    inst = instrument_verify_command(
+        cmd_str,
+        tmp_report_dir,
+        idx,
+        kind=kind,
+        structured_reporting=structured_reporting,
+    )
+    exec_cmd = inst["executed_command"]
+    adapter = inst["adapter"]
+    report_path = inst["report_path"]
+    is_test_cmd = bool(inst["is_test_command"])
+
+    t0 = time.monotonic()
+    timed_out = False
+    full_stdout = ""
+    full_stderr = ""
+    try:
+        proc = subprocess.run(
+            exec_cmd,
+            cwd=str(worktree_path),
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            env=verify_env,
+        )
+        exit_code = int(proc.returncode)
+        full_stdout = proc.stdout or ""
+        full_stderr = proc.stderr or ""
+        stdout_tail = full_stdout[-4000:] if full_stdout else ""
+        stderr_tail = full_stderr[-4000:] if full_stderr else ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        exit_code = -1
+        full_stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        timeout_msg = f"Verification command timed out after {timeout_sec}s"
+        full_stderr = f"{raw_err.rstrip()}\n{timeout_msg}".strip() if raw_err.strip() else timeout_msg
+        stdout_tail = full_stdout[-2000:]
+        stderr_tail = full_stderr[-4000:]
+
+    duration = round(time.monotonic() - t0, 2)
+    ok = (exit_code == 0) and not timed_out
+
+    parsed_struct: dict[str, Any] | None = None
+    excerpt_stdout_src = full_stdout
+    if adapter == "go_json":
+        parsed_struct = parse_go_test_json(full_stdout)
+        if parsed_struct and parsed_struct.get("display_stdout"):
+            excerpt_stdout_src = str(parsed_struct["display_stdout"])
+            stdout_tail = excerpt_stdout_src[-4000:]
+    elif adapter == "junit_xml" and isinstance(report_path, Path):
+        parsed_struct = parse_junit_xml(report_path)
+    elif adapter == "js_json" and isinstance(report_path, Path):
+        parsed_struct = parse_js_test_json(report_path)
+
+    stdout_log_path: str | None = None
+    stderr_log_path: str | None = None
+    if not ok:
+        stdout_log_path, stderr_log_path = _persist_check_logs(
+            verify_log_dir,
+            f"{idx:02d}_{name}",
+            full_stdout,
+            full_stderr,
+        )
+
+    check_skip_mode: str
+    check_skipped_count: int | None
+    check_skipped_names: list[str]
+    check_skipped_details: list[dict[str, str]]
+    is_unobservable = False
+
+    if parsed_struct is not None:
+        check_skip_mode = "structured"
+        check_skipped_count = int(parsed_struct["skipped_count"])
+        check_skipped_names = list(parsed_struct["skipped_tests"])
+        check_skipped_details = list(parsed_struct.get("skipped_test_details") or [])
+    else:
+        heur = detect_skipped_tests(full_stdout, full_stderr)
+        h_count = int(heur["skipped_count"])
+        h_names = list(heur["skipped_tests"])
+        if h_count > 0 or _has_observable_test_summary(full_stdout, full_stderr):
+            check_skip_mode = "heuristic"
+            check_skipped_count = h_count
+            check_skipped_names = h_names
+            check_skipped_details = [{"name": n, "package": "", "reason": ""} for n in h_names]
+        elif is_test_cmd:
+            check_skip_mode = "unobservable"
+            check_skipped_count = None
+            check_skipped_names = []
+            check_skipped_details = []
+            is_unobservable = True
+        else:
+            check_skip_mode = "not_applicable"
+            check_skipped_count = 0
+            check_skipped_names = []
+            check_skipped_details = []
+
+    check_entry: dict[str, Any] = {
+        "name": name,
+        "kind": kind,
+        "command": cmd_str,
+        "executed": True,
+        "selection_status": "executed",
+        "selection_phase": selection_phase,
+        "selection_reason": selection_reason,
+        "passed": ok,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "duration_sec": duration,
+        "skip_detection": check_skip_mode,
+        "skipped_count": check_skipped_count,
+        "skipped_tests": check_skipped_names,
+        "stdout_tail": stdout_tail,
+        "stderr_tail": stderr_tail,
+    }
+    if not ok:
+        if stdout_log_path:
+            check_entry["stdout_log_path"] = stdout_log_path
+        if stderr_log_path:
+            check_entry["stderr_log_path"] = stderr_log_path
+        if excerpt_stdout_src:
+            check_entry["stdout_excerpt"] = extract_failure_excerpt(excerpt_stdout_src)
+        if full_stderr:
+            check_entry["stderr_excerpt"] = extract_failure_excerpt(full_stderr)
+    if exec_cmd != cmd_str:
+        check_entry["executed_command"] = exec_cmd
+
+    return check_entry, check_skipped_details, is_unobservable
+
+
 def run_independent_verification(
     *,
     task_dir: Path,
@@ -1241,8 +1585,12 @@ def run_independent_verification(
     timeout_sec: int = 300,
     extra_allowed_files: list[str] | None = None,
     prepare_report: dict[str, Any] | None = None,
+    delta_files: list[str] | None = None,
+    delta_base_checkpoint: dict[str, Any] | None = None,
+    previous_check_outcomes: dict[str, str] | None = None,
+    force_full: bool = False,
 ) -> dict[str, Any]:
-    """Execute independent verification commands and full git/contract/anti-weakening audit."""
+    """Execute independent verification commands (with optional incremental fast-fail + final full gate) and integrity audit."""
     contract = read_json(task_dir / "contract.json")
     contract_check = verify_contract_integrity(task_dir)
     diff_info = inspect_worktree_changes(worktree_path, base_commit)
@@ -1260,10 +1608,29 @@ def run_independent_verification(
     block_on_changed_test_skip = (
         bool(cfg_verify.get("block_on_changed_test_skip", True)) if isinstance(cfg_verify, dict) else True
     )
+    incremental_enabled = bool(cfg_verify.get("incremental", True)) if isinstance(cfg_verify, dict) else True
 
-    checks: list[dict[str, Any]] = []
+    plan = select_incremental_verification_plan(
+        commands=commands,
+        command_source=source,
+        incremental_enabled=incremental_enabled,
+        delta_files=delta_files,
+        delta_base_checkpoint=delta_base_checkpoint,
+        previous_check_outcomes=previous_check_outcomes,
+        global_paths=list((contract or {}).get("verify_global_paths") or []),
+        contract_specs_error=(contract or {}).get("verify_specs_error"),
+        force_full=force_full,
+    )
+
+    use_incremental = bool(plan["use_incremental"])
+    phase1_selected_set = set(plan["phase1_selected"])
+    phase1_omitted_names = list(plan["phase1_omitted"])
+    reasons_by_name: dict[str, str] = dict(plan["reasons_by_name"])
+
+    checks_by_name: dict[str, dict[str, Any]] = {}
     passed_count = 0
     failed_count = 0
+    executed_count = 0
     observed_skipped_total = 0
     all_skipped_tests: list[str] = []
     all_skipped_details: list[dict[str, str]] = []
@@ -1275,152 +1642,147 @@ def run_independent_verification(
     if verify_log_dir.exists():
         shutil.rmtree(verify_log_dir, ignore_errors=True)
 
+    def _record_executed_check(
+        check_entry: dict[str, Any],
+        check_skipped_details: list[dict[str, str]],
+        is_unobservable: bool,
+    ) -> None:
+        nonlocal passed_count, failed_count, executed_count, observed_skipped_total
+        executed_count += 1
+        if check_entry["passed"]:
+            passed_count += 1
+        else:
+            failed_count += 1
+        if is_unobservable:
+            unobservable_commands.append(str(check_entry["command"]))
+        skip_mode = str(check_entry["skip_detection"])
+        if skip_mode != "not_applicable":
+            test_skip_modes.append(skip_mode)
+        sc = check_entry["skipped_count"]
+        if isinstance(sc, int):
+            observed_skipped_total += sc
+        for detail_item in check_skipped_details:
+            tname = detail_item["name"]
+            if tname not in seen_skipped_tests:
+                seen_skipped_tests.add(tname)
+                all_skipped_tests.append(tname)
+                all_skipped_details.append(detail_item)
+        checks_by_name[str(check_entry["name"])] = check_entry
+
+    phase2_executed_names: list[str] = []
+
     with tempfile.TemporaryDirectory(prefix="codex-dev-verify-") as tmp_report_dir_str:
         tmp_report_dir = Path(tmp_report_dir_str)
+
+        # Phase 1: Execute selected commands (either incremental subset or full set)
+        phase1_label = "incremental" if (use_incremental and phase1_omitted_names) else "full"
         for idx, item in enumerate(commands, 1):
-            cmd_str = item["command"]
-            name = item["name"]
-            kind = item["kind"]
-            inst = instrument_verify_command(
-                cmd_str,
-                tmp_report_dir,
-                idx,
-                kind=kind,
+            name = str(item["name"])
+            if name not in phase1_selected_set:
+                continue
+            entry, sk_details, is_unobs = _execute_single_verify_check(
+                item=item,
+                idx=idx,
+                worktree_path=worktree_path,
+                tmp_report_dir=tmp_report_dir,
+                verify_log_dir=verify_log_dir,
+                verify_env=verify_env,
+                timeout_sec=timeout_sec,
                 structured_reporting=structured_reporting,
+                selection_phase=phase1_label,
+                selection_reason=reasons_by_name.get(name, "selected"),
             )
-            exec_cmd = inst["executed_command"]
-            adapter = inst["adapter"]
-            report_path = inst["report_path"]
-            is_test_cmd = bool(inst["is_test_command"])
+            _record_executed_check(entry, sk_details, is_unobs)
 
-            t0 = time.monotonic()
-            timed_out = False
-            full_stdout = ""
-            full_stderr = ""
-            try:
-                proc = subprocess.run(
-                    exec_cmd,
-                    cwd=str(worktree_path),
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    env=verify_env,
+        # Check early changed-test skip blocking before deciding whether to run Phase 2
+        phase1_changed_skip_blocked = False
+        if block_on_changed_test_skip and all_skipped_tests:
+            p1_skipped_changed, _ = find_skipped_changed_tests(
+                worktree_path,
+                list(diff_info.get("all_changed_files") or []),
+                all_skipped_tests,
+            )
+            phase1_changed_skip_blocked = bool(p1_skipped_changed)
+
+        phase1_clean = (
+            contract_check["valid"]
+            and integrity_audit["passed"]
+            and failed_count == 0
+            and not phase1_changed_skip_blocked
+        )
+
+        # Phase 2 (Final Full Gate — Option A):
+        # If incremental Phase 1 passed, execute all remaining omitted checks on the same immutable commit
+        # so final acceptance ALWAYS verifies 100% of commands without re-running Phase 1 passes.
+        if use_incremental and phase1_omitted_names and phase1_clean:
+            for idx, item in enumerate(commands, 1):
+                name = str(item["name"])
+                if name in checks_by_name:
+                    continue
+                phase2_executed_names.append(name)
+                entry, sk_details, is_unobs = _execute_single_verify_check(
+                    item=item,
+                    idx=idx,
+                    worktree_path=worktree_path,
+                    tmp_report_dir=tmp_report_dir,
+                    verify_log_dir=verify_log_dir,
+                    verify_env=verify_env,
+                    timeout_sec=timeout_sec,
+                    structured_reporting=structured_reporting,
+                    selection_phase="final_full_gate",
+                    selection_reason="final_full_gate_after_incremental_pass",
                 )
-                exit_code = int(proc.returncode)
-                full_stdout = proc.stdout or ""
-                full_stderr = proc.stderr or ""
-                stdout_tail = full_stdout[-4000:] if full_stdout else ""
-                stderr_tail = full_stderr[-4000:] if full_stderr else ""
-            except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                exit_code = -1
-                full_stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                timeout_msg = f"Verification command timed out after {timeout_sec}s"
-                full_stderr = f"{raw_err.rstrip()}\n{timeout_msg}".strip() if raw_err.strip() else timeout_msg
-                stdout_tail = full_stdout[-2000:]
-                stderr_tail = full_stderr[-4000:]
+                _record_executed_check(entry, sk_details, is_unobs)
 
-            duration = round(time.monotonic() - t0, 2)
-            ok = (exit_code == 0) and not timed_out
-            if ok:
-                passed_count += 1
+    # Assemble final checks list in original declaration order; mark unexecuted checks explicitly as omitted_by_scope
+    checks: list[dict[str, Any]] = []
+    omitted_count = 0
+    check_outcomes: dict[str, str] = {}
+    prev_outcomes_map = previous_check_outcomes or {}
+
+    for item in commands:
+        name = str(item["name"])
+        if name in checks_by_name:
+            chk = checks_by_name[name]
+            checks.append(chk)
+            if not chk["passed"]:
+                check_outcomes[name] = "failed"
+            elif chk.get("skip_detection") == "unobservable":
+                check_outcomes[name] = "unobservable"
             else:
-                failed_count += 1
+                check_outcomes[name] = "passed"
+        else:
+            omitted_count += 1
+            checks.append(
+                {
+                    "name": name,
+                    "kind": str(item["kind"]),
+                    "command": str(item["command"]),
+                    "executed": False,
+                    "selection_status": "omitted_by_scope",
+                    "selection_phase": "omitted",
+                    "selection_reason": reasons_by_name.get(name, "omitted_unaffected_by_delta"),
+                    "passed": None,
+                    "exit_code": None,
+                    "timed_out": False,
+                    "duration_sec": 0.0,
+                    "skip_detection": "not_applicable",
+                    "skipped_count": 0,
+                    "skipped_tests": [],
+                    "stdout_tail": "",
+                    "stderr_tail": "",
+                }
+            )
+            # Carry forward prior verified outcome for untouched checks so future rounds stay accurate
+            check_outcomes[name] = prev_outcomes_map.get(name, "unverified")
 
-            parsed_struct: dict[str, Any] | None = None
-            excerpt_stdout_src = full_stdout
-            if adapter == "go_json":
-                parsed_struct = parse_go_test_json(full_stdout)
-                if parsed_struct and parsed_struct.get("display_stdout"):
-                    excerpt_stdout_src = str(parsed_struct["display_stdout"])
-                    stdout_tail = excerpt_stdout_src[-4000:]
-            elif adapter == "junit_xml" and isinstance(report_path, Path):
-                parsed_struct = parse_junit_xml(report_path)
-            elif adapter == "js_json" and isinstance(report_path, Path):
-                parsed_struct = parse_js_test_json(report_path)
+    final_full_verified = omitted_count == 0
+    if use_incremental and phase1_omitted_names:
+        verification_mode = "incremental_then_full" if final_full_verified else "incremental_failed"
+    else:
+        verification_mode = "full"
 
-            stdout_log_path: str | None = None
-            stderr_log_path: str | None = None
-            if not ok:
-                stdout_log_path, stderr_log_path = _persist_check_logs(
-                    verify_log_dir,
-                    f"{idx:02d}_{name}",
-                    full_stdout,
-                    full_stderr,
-                )
-
-            check_skip_mode: str
-            check_skipped_count: int | None
-            check_skipped_names: list[str]
-            check_skipped_details: list[dict[str, str]]
-
-            if parsed_struct is not None:
-                check_skip_mode = "structured"
-                check_skipped_count = int(parsed_struct["skipped_count"])
-                check_skipped_names = list(parsed_struct["skipped_tests"])
-                check_skipped_details = list(parsed_struct.get("skipped_test_details") or [])
-            else:
-                heur = detect_skipped_tests(full_stdout, full_stderr)
-                h_count = int(heur["skipped_count"])
-                h_names = list(heur["skipped_tests"])
-                if h_count > 0 or _has_observable_test_summary(full_stdout, full_stderr):
-                    check_skip_mode = "heuristic"
-                    check_skipped_count = h_count
-                    check_skipped_names = h_names
-                    check_skipped_details = [{"name": n, "package": "", "reason": ""} for n in h_names]
-                elif is_test_cmd:
-                    check_skip_mode = "unobservable"
-                    check_skipped_count = None
-                    check_skipped_names = []
-                    check_skipped_details = []
-                    unobservable_commands.append(cmd_str)
-                else:
-                    check_skip_mode = "not_applicable"
-                    check_skipped_count = 0
-                    check_skipped_names = []
-                    check_skipped_details = []
-
-            if check_skip_mode != "not_applicable":
-                test_skip_modes.append(check_skip_mode)
-            if isinstance(check_skipped_count, int):
-                observed_skipped_total += check_skipped_count
-            for detail_item in check_skipped_details:
-                tname = detail_item["name"]
-                if tname not in seen_skipped_tests:
-                    seen_skipped_tests.add(tname)
-                    all_skipped_tests.append(tname)
-                    all_skipped_details.append(detail_item)
-
-            check_entry: dict[str, Any] = {
-                "name": name,
-                "kind": kind,
-                "command": cmd_str,
-                "passed": ok,
-                "exit_code": exit_code,
-                "timed_out": timed_out,
-                "duration_sec": duration,
-                "skip_detection": check_skip_mode,
-                "skipped_count": check_skipped_count,
-                "skipped_tests": check_skipped_names,
-                "stdout_tail": stdout_tail,
-                "stderr_tail": stderr_tail,
-            }
-            if not ok:
-                if stdout_log_path:
-                    check_entry["stdout_log_path"] = stdout_log_path
-                if stderr_log_path:
-                    check_entry["stderr_log_path"] = stderr_log_path
-                if excerpt_stdout_src:
-                    check_entry["stdout_excerpt"] = extract_failure_excerpt(excerpt_stdout_src)
-                if full_stderr:
-                    check_entry["stderr_excerpt"] = extract_failure_excerpt(full_stderr)
-            if exec_cmd != cmd_str:
-                check_entry["executed_command"] = exec_cmd
-            checks.append(check_entry)
-
-    # Aggregate tri-state skip observability across all test checks
+    # Aggregate tri-state skip observability across EXECUTED test checks ONLY (never conflate with omitted_by_scope)
     if not test_skip_modes:
         report_skip_detection = "not_applicable"
         skipped_tests_total: int | None = 0
@@ -1485,31 +1847,58 @@ def run_independent_verification(
                 }
             )
             integrity_audit["passed"] = False
+            for chk in checks:
+                if chk.get("executed") and any(t in (chk.get("skipped_tests") or []) for t in skipped_changed):
+                    check_outcomes[str(chk["name"])] = "changed_tests_skipped"
 
-    # Overall pass requires: contract valid, zero failed verification checks, zero integrity blocking issues
+    # Overall pass STRICTLY requires full verification (omitted_count == 0 and final_full_verified)
     overall_passed = (
         contract_check["valid"]
         and failed_count == 0
         and integrity_audit["passed"]
+        and final_full_verified
     )
 
     failure_reasons: list[str] = []
     if not contract_check["valid"]:
         failure_reasons.append(contract_check["reason"])
     for chk in checks:
-        if not chk["passed"]:
+        if chk.get("executed") and not chk.get("passed"):
             failure_reasons.append(f"Check '{chk['name']}' failed (exit={chk['exit_code']}): {chk['command']}")
     for issue in integrity_audit["blocking_issues"]:
         failure_reasons.append(issue["message"])
 
+    incremental_policy = {
+        "enabled": incremental_enabled,
+        "used": use_incremental,
+        "fallback_reason": plan["fallback_reason"],
+        "delta_base_checkpoint_id": (
+            str(delta_base_checkpoint.get("checkpoint_id")) if isinstance(delta_base_checkpoint, dict) and delta_base_checkpoint.get("checkpoint_id") else None
+        ),
+        "delta_base_commit_sha": (
+            str(delta_base_checkpoint.get("commit_sha")) if isinstance(delta_base_checkpoint, dict) and delta_base_checkpoint.get("commit_sha") else None
+        ),
+        "delta_files": sorted(set(normalize_target_path(f) for f in (delta_files or []) if normalize_target_path(f))),
+        "phase1_selected": list(plan["phase1_selected"]),
+        "phase1_omitted": phase1_omitted_names,
+        "phase2_executed": phase2_executed_names,
+        "final_full_verified": final_full_verified,
+    }
+
     report = {
         "verified_at": utc_now(),
         "passed": overall_passed,
+        "verification_mode": verification_mode,
+        "final_full_verified": final_full_verified,
         "command_source": source,
         "explicit_env_keys": sorted(explicit_env.keys()) if isinstance(explicit_env, dict) else [],
         "commands_total": len(checks),
+        "commands_executed": executed_count,
+        "commands_omitted": omitted_count,
         "commands_passed": passed_count,
         "commands_failed": failed_count,
+        "incremental_policy": incremental_policy,
+        "check_outcomes": check_outcomes,
         "skip_detection": report_skip_detection,
         "skipped_tests_total": skipped_tests_total,
         "skipped_tests": all_skipped_tests[:25],

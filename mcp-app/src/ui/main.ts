@@ -18,8 +18,12 @@ interface VerificationCheck {
   name: string;
   kind: string;
   command: string;
-  passed: boolean;
-  exit_code: number;
+  executed?: boolean;
+  selection_status?: string;
+  selection_phase?: string;
+  selection_reason?: string;
+  passed: boolean | null;
+  exit_code: number | null;
   duration_sec: number;
   skip_detection?: string;
   skipped_count?: number | null;
@@ -306,8 +310,13 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
         : [];
 
   const verTotal = Number(verSummary?.commands_total ?? checks.length ?? 0);
-  const verPassed = Number(verSummary?.commands_passed ?? checks.filter((c) => c.passed).length ?? 0);
-  const verFailed = Number(verSummary?.commands_failed ?? checks.filter((c) => !c.passed).length ?? 0);
+  const verPassed = Number(verSummary?.commands_passed ?? checks.filter((c) => c.passed === true).length ?? 0);
+  const verFailed = Number(
+    verSummary?.commands_failed ?? checks.filter((c) => c.selection_status !== "omitted_by_scope" && c.passed === false).length ?? 0
+  );
+  const verOmitted = Number(
+    verSummary?.commands_omitted ?? checks.filter((c) => c.selection_status === "omitted_by_scope").length ?? 0
+  );
   const verSkipMode = isVerifyingNow
     ? ""
     : String(verSummary?.skip_detection ?? verFull?.skip_detection ?? "");
@@ -390,26 +399,38 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
     checks.length > 0
       ? `<div class="check-list">
           ${checks
-            .map(
-              (c) => `
-              <div class="check-row">
+            .map((c) => {
+              const isOmitted = c.selection_status === "omitted_by_scope" || c.executed === false;
+              const glyphClass = isOmitted ? "is-omitted" : c.passed ? "is-pass" : "is-fail";
+              const glyphChar = isOmitted ? "–" : c.passed ? "✓" : "×";
+              const phaseTag =
+                !isOmitted && c.selection_phase === "final_full_gate"
+                  ? " · full-gate"
+                  : !isOmitted && c.selection_phase === "incremental"
+                    ? " · inc"
+                    : "";
+              const rightText = isOmitted
+                ? "omitted (scope)"
+                : `exit ${esc(c.exit_code)} · ${esc(c.duration_sec)}s${phaseTag}${
+                    c.skip_detection === "unobservable" || c.skipped_count === null
+                      ? " · skip ?"
+                      : c.skipped_count && c.skipped_count > 0
+                        ? ` · ${esc(c.skipped_count)} skip`
+                        : ""
+                  }`;
+              return `
+              <div class="check-row${isOmitted ? " is-omitted-row" : ""}">
                 <div class="check-left">
-                  <span class="glyph-box ${c.passed ? "is-pass" : "is-fail"}">${c.passed ? "✓" : "×"}</span>
+                  <span class="glyph-box ${glyphClass}">${glyphChar}</span>
                   <div class="check-info">
                     <div class="check-name">${esc(c.name)}</div>
-                    <div class="check-cmd" title="${esc(c.command)}">${esc(c.command)}</div>
+                    <div class="check-cmd" title="${esc(c.selection_reason ? `${c.command} (${c.selection_reason})` : c.command)}">${esc(c.command)}</div>
                   </div>
                 </div>
-                <div class="check-right">exit ${esc(c.exit_code)} · ${esc(c.duration_sec)}s${
-                  c.skip_detection === "unobservable" || c.skipped_count === null
-                    ? " · skip ?"
-                    : c.skipped_count && c.skipped_count > 0
-                      ? ` · ${esc(c.skipped_count)} skip`
-                      : ""
-                }</div>
+                <div class="check-right" title="${esc(c.selection_reason || "")}">${rightText}</div>
               </div>
-            `,
-            )
+            `;
+            })
             .join("")}
         </div>`
       : `<p class="muted-placeholder">${isVerifyingNow ? "Running independent verification…" : "No verification commands executed yet."}</p>`;
@@ -417,6 +438,12 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
   const auditChips: Array<{ text: string; warn?: boolean; title?: string }> = [];
   if (verSummary) {
     auditChips.push({ text: `CONTRACT ${verSummary.contract_valid ? "VERIFIED" : "TAMPERED"}` });
+    const verModeStr = String(verSummary.verification_mode ?? "");
+    if (verModeStr === "incremental_then_full") {
+      auditChips.push({ text: "INC→FULL", title: "Incremental Phase 1 passed; Phase 2 final full gate verified remaining checks on same commit." });
+    } else if (verModeStr === "incremental_failed" && verOmitted > 0) {
+      auditChips.push({ text: `OMITTED ${verOmitted}`, title: `${verOmitted} unaffected check(s) omitted by incremental scope (distinct from test skips).` });
+    }
     const blockingCount = Number(verSummary.blocking_audit_issues ?? 0);
     const warnCount = Number(verSummary.warnings ?? 0);
     auditChips.push({ text: `AUDIT ${blockingCount === 0 ? "CLEAN" : `${blockingCount} BLOCKING`}` });

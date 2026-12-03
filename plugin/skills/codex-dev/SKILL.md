@@ -64,7 +64,7 @@ You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Bui
    - `## Implementation Plan` (list independently reversible units in dependency order, such as data, service, and API layers with their tests)
    - `## Acceptance Criteria` (concrete, verifiable checklist items)
    - `## Builder Checks` (minimal sufficient, fast, offline, sandbox-safe dev self-checks executed inside `workspace-write`)
-   - `## Verification Commands` (authoritative host-level acceptance checks: full regression/integration tests, full build/lint/typecheck)
+   - `## Verification Commands` (authoritative host-level acceptance checks: full regression/integration tests, full build/lint/typecheck; optionally paired with scope/dependency declarations for incremental repair verification)
    - `## Out of Scope`
 2. **Testing Responsibility Split (Builder vs. Verifier — do NOT hardcode stack rules in framework)**:
    - **`## Builder Checks` (Builder development self-check)**:
@@ -75,6 +75,7 @@ You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Bui
      - Include authoritative host-level acceptance checks: full regression suites, integration tests (with `--verify-env` / host services as needed), full build/lint/typecheck.
      - Independent host verification is **always** retained; Verifier never trusts Builder's self-reported `commands_run`.
      - **Necessary overlap is fine**: do not strip essential commands from `Verification Commands` just because Builder already ran a subset locally.
+     - **Optional change-scope & dependency declarations (for fast incremental repair verification)**: for multi-module repos, declare each command's `id`, impacted `paths`, `depends_on` (for indirect dependencies), `always_run`, and optional `global_paths` via annotated bullets (e.g. `` - `python3 -m unittest test_api.py` [id=api; paths=api/,test_api.py; depends_on=core] ``) or a fenced `json` block. During intermediate repairs, the Orchestrator deterministically runs previously failed + delta-impacted + transitively dependent checks first; when those pass, it automatically runs all remaining checks on the same commit before entering `REVIEWING`. Any unmapped file, global/config change, or incomplete declaration conservatively falls back to full verification.
 3. Lock the contract via stdin:
    ```bash
    codex-dev plan --task-id <task_id> --plan-file - <<'EOF'

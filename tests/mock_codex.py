@@ -675,6 +675,43 @@ def main() -> int:
         out_file.write_text(json.dumps(dishonest_obj, indent=2), encoding="utf-8")
         return 0
 
+    elif scenario == "incremental_multi_module":
+        # Multi-module scenario with core -> api (dependent) and billing (independent):
+        # Call 1 (Build): core ok, billing ok, api buggy -> full verify fails api
+        # Call 2 (Repair 1): edits api/handler.py still buggy -> incremental runs ONLY api, omits core & billing
+        # Call 3 (Repair 2): fixes api/handler.py -> incremental Phase 1 passes api -> Phase 2 final full gate runs core & billing -> REVIEWING
+        # Call 4 (Review Repair): edits ONLY core/util.py breaking api indirectly -> incremental selects core + api (transitive dep), omits billing!
+        # Call 5 (Repair after review): fixes core/util.py AND touches shared/settings.py (global_paths) -> conservative full fallback!
+        if call_index == 1:
+            (wt / "core" / "util.py").write_text("def factor():\n    return 2\n", encoding="utf-8")
+            (wt / "api" / "handler.py").write_text(
+                "from core.util import factor\n\ndef compute(x):\n    return x * factor() + 999  # bug 1\n",
+                encoding="utf-8",
+            )
+            (wt / "billing" / "invoice.py").write_text("def total(a, b):\n    return a + b\n", encoding="utf-8")
+            summary = "Initial multi-module build (api has deliberate bug)."
+        elif call_index == 2:
+            (wt / "api" / "handler.py").write_text(
+                "from core.util import factor\n\ndef compute(x):\n    return x * factor() + 1  # bug 2\n",
+                encoding="utf-8",
+            )
+            summary = "Updated api/handler.py (still off by 1)."
+        elif call_index == 3:
+            (wt / "api" / "handler.py").write_text(
+                "from core.util import factor\n\ndef compute(x):\n    return x * factor()\n",
+                encoding="utf-8",
+            )
+            summary = "Fixed api/handler.py."
+        elif call_index == 4:
+            # Review repair touches ONLY core/util.py -> breaks api indirectly (factor returns 3 instead of 2)
+            (wt / "core" / "util.py").write_text("def factor():\n    return 3\n", encoding="utf-8")
+            summary = "Refactored core/util.py factor()."
+        else:
+            # Final repair fixes core/util.py and touches global_paths file shared/settings.py
+            (wt / "core" / "util.py").write_text("def factor():\n    return 2\n", encoding="utf-8")
+            (wt / "shared" / "settings.py").write_text("FACTOR_MODE = 'strict'\n", encoding="utf-8")
+            summary = "Restored core/util.py and updated shared/settings.py."
+
     else:
         summary = f"Unknown scenario {scenario}"
 

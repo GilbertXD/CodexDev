@@ -428,12 +428,20 @@ def _format_verification_feedback(report: dict[str, Any], repair_round: int) -> 
         "Independent verification failed. Fix all issues below without weakening tests or altering the immutable plan contract.",
         "",
     ]
+    ver_mode = str(report.get("verification_mode") or "full")
+    omitted = [c for c in (report.get("checks") or []) if c.get("selection_status") == "omitted_by_scope"]
+    if ver_mode == "incremental_failed" and omitted:
+        lines.append(
+            f"- **Incremental Verification Scope**: Ran {report.get('commands_executed', 0)}/{report.get('commands_total', 0)} "
+            f"impacted check(s) first and stopped fast on failure ({len(omitted)} unaffected check(s) deferred until final full acceptance)."
+        )
+        lines.append("")
     if not report.get("contract_integrity", {}).get("valid", True):
         lines.append(f"- **Contract Integrity Violation**: {report['contract_integrity'].get('reason')}")
     for issue in report.get("diff_audit", {}).get("blocking_issues", []):
         lines.append(f"- **Integrity Audit Blocking Issue** (`{issue.get('file')}`): {issue.get('message')}")
     for chk in report.get("checks", []):
-        if not chk.get("passed"):
+        if chk.get("executed", True) and not chk.get("passed"):
             lines.append(f"## Failed Check: `{chk['name']}` (`{chk['command']}`, exit={chk['exit_code']})")
             log_refs: list[str] = []
             if chk.get("stdout_log_path"):
@@ -2502,6 +2510,7 @@ class Orchestrator:
         skip_prepare: bool = False,
         timeout_sec: int | None = None,
         from_failed: bool = False,
+        force_full: bool = False,
     ) -> dict[str, Any]:
         """Run non-sandbox dependency preparation (if needed) and independent verification."""
         tid = self.resolve_task_id(task_id)
@@ -2663,6 +2672,42 @@ class Orchestrator:
             eff_timeout = int(timeout_sec if timeout_sec is not None else cfg.get("verify_timeout_sec", 300))
             explicit_cmds = verify_commands if verify_commands is not None else (meta.get("explicit_verify_commands") or None)
 
+            # Resolve latest active verified checkpoint on the same PLAN contract for deterministic incremental delta selection
+            current_head = get_head_commit(worktree_path)
+            cur_plan_version = int(state.get("plan_version") or 1)
+            cur_plan_sha = state.get("contract_sha256")
+            delta_base_cp: dict[str, Any] | None = None
+            for cp in reversed(load_checkpoints(tdir)):
+                if cp.get("status") != "active":
+                    continue
+                if cp.get("commit_sha") == current_head:
+                    continue
+                if cp.get("verification_status") not in {"passed", "failed"}:
+                    continue
+                if int(cp.get("plan_version") or 0) != cur_plan_version:
+                    continue
+                if cur_plan_sha and cp.get("plan_sha256") and cp.get("plan_sha256") != cur_plan_sha:
+                    continue
+                delta_base_cp = cp
+                break
+
+            delta_files: list[str] | None = None
+            prev_check_outcomes: dict[str, str] | None = None
+            if delta_base_cp is not None:
+                try:
+                    inc_delta = inspect_delta_changes(
+                        worktree_path,
+                        str(delta_base_cp["commit_sha"]),
+                        to_ref=current_head,
+                        include_diff=False,
+                    )
+                    delta_files = list(inc_delta.get("all_changed_files") or [])
+                except Exception:
+                    delta_files = None
+                vmeta = delta_base_cp.get("verification_meta")
+                if isinstance(vmeta, dict) and isinstance(vmeta.get("check_outcomes"), dict):
+                    prev_check_outcomes = {str(k): str(v) for k, v in vmeta["check_outcomes"].items()}
+
             report = run_independent_verification(
                 task_dir=tdir,
                 worktree_path=worktree_path,
@@ -2673,6 +2718,10 @@ class Orchestrator:
                 timeout_sec=eff_timeout,
                 extra_allowed_files=extra_allowed_files,
                 prepare_report=prep_report if (prep_report and prep_report["ran"]) else None,
+                delta_files=delta_files,
+                delta_base_checkpoint=delta_base_cp,
+                previous_check_outcomes=prev_check_outcomes,
+                force_full=force_full,
             )
 
             state["diff_stats"] = report["diff_stats"]
@@ -2680,13 +2729,20 @@ class Orchestrator:
             raw_skipped_total = report.get("skipped_tests_total")
             skipped_total: int | None = None if raw_skipped_total is None else int(raw_skipped_total)
             skipped_names = list(report.get("skipped_tests") or [])
+            ver_mode = str(report.get("verification_mode") or "full")
+            inc_policy = report.get("incremental_policy") or {}
             state["verification_summary"] = {
                 "verified_at": report["verified_at"],
                 "passed": report["passed"],
+                "verification_mode": ver_mode,
+                "final_full_verified": bool(report.get("final_full_verified", True)),
                 "command_source": report["command_source"],
                 "commands_total": report["commands_total"],
+                "commands_executed": int(report.get("commands_executed", report["commands_total"])),
+                "commands_omitted": int(report.get("commands_omitted", 0)),
                 "commands_passed": report["commands_passed"],
                 "commands_failed": report["commands_failed"],
+                "incremental_policy": inc_policy,
                 "skip_detection": skip_detection,
                 "skipped_tests_total": skipped_total,
                 "skipped_tests": skipped_names,
@@ -2699,6 +2755,10 @@ class Orchestrator:
                         "name": c["name"],
                         "kind": c["kind"],
                         "command": c["command"],
+                        "executed": bool(c.get("executed", True)),
+                        "selection_status": str(c.get("selection_status") or "executed"),
+                        "selection_phase": str(c.get("selection_phase") or "full"),
+                        "selection_reason": str(c.get("selection_reason") or ""),
                         "passed": c["passed"],
                         "exit_code": c["exit_code"],
                         "duration_sec": c["duration_sec"],
@@ -2710,7 +2770,7 @@ class Orchestrator:
                                 for k in ("stdout_log_path", "stderr_log_path")
                                 if c.get(k)
                             }
-                            if not c["passed"]
+                            if (c.get("executed", True) and not c["passed"])
                             else {}
                         ),
                     }
@@ -2725,7 +2785,12 @@ class Orchestrator:
                 verification_status="passed" if report["passed"] else "failed",
                 summary={
                     "commands_passed": report["commands_passed"],
+                    "commands_executed": int(report.get("commands_executed", report["commands_total"])),
+                    "commands_omitted": int(report.get("commands_omitted", 0)),
                     "commands_total": report["commands_total"],
+                    "verification_mode": ver_mode,
+                    "final_full_verified": bool(report.get("final_full_verified", True)),
+                    "check_outcomes": dict(report.get("check_outcomes") or {}),
                     "passed": report["passed"],
                 },
             )
@@ -2738,10 +2803,17 @@ class Orchestrator:
             else:
                 skip_log_part = ""
 
+            omitted_log_part = (
+                f" | Omitted by scope: `{report.get('commands_omitted', 0)}`"
+                if int(report.get("commands_omitted", 0)) > 0
+                else ""
+            )
             self.store.append_execution_log(
                 tid,
                 f"Independent Verification ({'PASSED' if report['passed'] else 'FAILED'})",
-                f"- Source: `{report['command_source']}` | Passed: `{report['commands_passed']}/{report['commands_total']}`"
+                f"- Mode: `{ver_mode}` (final_full_verified=`{report.get('final_full_verified', True)}`)\n"
+                f"- Source: `{report['command_source']}` | Passed: `{report['commands_passed']}/{report['commands_total']}` "
+                f"(executed=`{report.get('commands_executed', report['commands_total'])}`{omitted_log_part})"
                 + skip_log_part
                 + "\n"
                 f"- Contract integrity: `{report['contract_integrity']['valid']}`\n"
@@ -2868,6 +2940,7 @@ class Orchestrator:
         prepare_commands: list[str] | None = None,
         skip_prepare: bool = False,
         verify_timeout_sec: int | None = None,
+        force_full_verify: bool = False,
     ) -> dict[str, Any]:
         """Run one deterministic Pre-Prepare -> Execute -> Checkpoint -> Post-Tidy -> Verify cycle."""
         parsed_verify_env = parse_env_assignments(verify_env)
@@ -2912,6 +2985,7 @@ class Orchestrator:
             verify_env=parsed_verify_env or None,
             skip_prepare=skip_prepare,
             timeout_sec=verify_timeout_sec,
+            force_full=force_full_verify,
         )
         return {
             "ok": ver_res["ok"],

@@ -110,6 +110,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicitly allow verifying existing worktree changes when FAILED due to timeout.",
     )
+    vp.add_argument(
+        "--full",
+        action="store_true",
+        help="Force full verification of all commands, bypassing incremental change-scope selection.",
+    )
 
     # run-round
     rrp = sub.add_parser("run-round", help="Prepare environment before Builder, execute Builder, tidy dependencies, and verify.")
@@ -123,6 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     rrp.add_argument("--prepare-cmd", action="append", default=None, help="Explicit pre-Builder prepare command.")
     rrp.add_argument("--skip-prepare", action="store_true", help="Skip automatic post-Builder dependency tidy.")
     rrp.add_argument("--verify-timeout", type=int, default=None, help="Verification command timeout in seconds.")
+    rrp.add_argument("--full-verify", action="store_true", help="Force full verification on this round.")
 
     # review
     rvp = sub.add_parser("review", help="Record Antigravity semantic Code Review verdict.")
@@ -287,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
                 skip_prepare=args.skip_prepare,
                 timeout_sec=args.timeout,
                 from_failed=args.from_failed,
+                force_full=args.full,
             )
             _print_json(res)
             return 0 if res["ok"] else 2
@@ -303,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                 prepare_commands=args.prepare_cmd,
                 skip_prepare=args.skip_prepare,
                 verify_timeout_sec=args.verify_timeout,
+                force_full_verify=args.full_verify,
             )
             _print_json(res)
             return 0 if res["ok"] else 2

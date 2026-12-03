@@ -2780,6 +2780,216 @@ Add standalone documents with migration, API, and integration tests.
         self.assertEqual(res_disk["diff_cross_check"], cross)
         self.assertTrue(res_disk["result_validation"]["valid"])
 
+    def test_46_incremental_verification_scope_dependencies_fallback_and_final_full_gate(self) -> None:
+        from codex_dev.contract import parse_plan_markdown
+        from codex_dev.verifier import select_incremental_verification_plan
+
+        # A. Contract parsing supports both fenced JSON block and annotated Markdown bullets
+        plan_json_spec = """# Plan
+## Verification Commands
+```json
+{
+  "global_paths": ["shared/"],
+  "checks": [
+    {"id": "core", "command": "python3 -m unittest test_core.py", "paths": ["core/", "test_core.py"]},
+    {"id": "api", "command": "python3 -m unittest test_api.py", "paths": ["api/", "test_api.py"], "depends_on": ["core"]},
+    {"id": "billing", "command": "python3 -m unittest test_billing.py", "paths": ["billing/", "test_billing.py"]}
+  ]
+}
+```
+"""
+        parsed_json = parse_plan_markdown(plan_json_spec)
+        self.assertEqual(len(parsed_json["verify_specs"]), 3)
+        self.assertEqual(parsed_json["verify_global_paths"], ["shared/"])
+        self.assertEqual(parsed_json["verify_specs"][1]["depends_on"], ["core"])
+        self.assertIsNone(parsed_json["verify_specs_error"])
+
+        # Direct unit check: unmapped changed file falls back conservatively to full verification
+        unmapped_plan = select_incremental_verification_plan(
+            commands=parsed_json["verify_specs"],
+            command_source="plan_contract",
+            incremental_enabled=True,
+            delta_files=["docs/README.md"],
+            delta_base_checkpoint={"checkpoint_id": "cp-001", "commit_sha": "abc"},
+            previous_check_outcomes={"core": "passed", "api": "passed", "billing": "passed"},
+            global_paths=parsed_json["verify_global_paths"],
+        )
+        self.assertFalse(unmapped_plan["use_incremental"])
+        self.assertIn("unmapped_changed_file:docs/README.md", unmapped_plan["fallback_reason"])
+
+        # B. Full end-to-end 3-module repo test with an external execution-trace log proving exact commands run
+        repo = self.tmp_path / "inc_multi_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        (repo / "core").mkdir()
+        (repo / "api").mkdir()
+        (repo / "billing").mkdir()
+        (repo / "shared").mkdir()
+        (repo / "core" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "api" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "billing" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "shared" / "__init__.py").write_text("", encoding="utf-8")
+        (repo / "core" / "util.py").write_text("def factor():\n    return 1\n", encoding="utf-8")
+        (repo / "api" / "handler.py").write_text("from core.util import factor\ndef compute(x):\n    return x * factor()\n", encoding="utf-8")
+        (repo / "billing" / "invoice.py").write_text("def total(a, b):\n    return a + b\n", encoding="utf-8")
+        (repo / "shared" / "settings.py").write_text("FACTOR_MODE = 'default'\n", encoding="utf-8")
+
+        trace_log = self.tmp_path / "verify_exec_trace.log"
+
+        def _write_traced_test(filename: str, tag: str, body: str) -> None:
+            (repo / filename).write_text(
+                "import os, unittest\n"
+                "from pathlib import Path\n"
+                f"with Path(os.environ['VERIFY_TRACE_LOG']).open('a', encoding='utf-8') as _f: _f.write('{tag}\\n')\n"
+                + body,
+                encoding="utf-8",
+            )
+
+        _write_traced_test(
+            "test_core.py",
+            "core",
+            "from core.util import factor\nclass TCore(unittest.TestCase):\n    def test_factor(self):\n        self.assertGreaterEqual(factor(), 2)\n",
+        )
+        _write_traced_test(
+            "test_api.py",
+            "api",
+            "from api.handler import compute\nclass TApi(unittest.TestCase):\n    def test_compute(self):\n        self.assertEqual(compute(5), 10)\n",
+        )
+        _write_traced_test(
+            "test_billing.py",
+            "billing",
+            "from billing.invoice import total\nclass TBilling(unittest.TestCase):\n    def test_total(self):\n        self.assertEqual(total(2, 3), 5)\n",
+        )
+
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.name", "Test User")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-m", "initial multi-module repo")
+
+        plan_multi = """# Plan: Multi-Module Incremental Verification
+
+## Target Files
+- `core/util.py`
+- `api/handler.py`
+- `billing/invoice.py`
+- `shared/settings.py`
+
+## Acceptance Criteria
+- core.util.factor() returns 2
+- api.handler.compute(5) returns 10
+- billing.invoice.total(2, 3) returns 5
+
+## Builder Checks
+- `python3 -m unittest test_core.py test_api.py`
+
+## Verification Commands
+- global_paths: `shared/`
+- `python3 -m unittest test_core.py -v` [id=core; paths=core/,test_core.py]
+- `python3 -m unittest test_api.py -v` [id=api; paths=api/,test_api.py; depends_on=core]
+- `python3 -m unittest test_billing.py -v` [id=billing; paths=billing/,test_billing.py]
+"""
+        rec_file = self.tmp_path / "inc_multi_rec.json"
+        os.environ["MOCK_CODEX_SCENARIO"] = "incremental_multi_module"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec_file)
+
+        def _drain_trace() -> list[str]:
+            if not trace_log.is_file():
+                return []
+            lines = [ln.strip() for ln in trace_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            trace_log.unlink()
+            return lines
+
+        tid = self.orch.init_task(
+            name="Incremental multi-module",
+            repo_path=repo,
+            verify_env=[f"VERIFY_TRACE_LOG={trace_log}"],
+            max_verify_repairs=5,
+            max_review_repairs=3,
+        )["task"]["task_id"]
+        self.orch.save_plan(tid, plan_multi)
+
+        # Round 0 (Initial Build): no prior verified checkpoint -> MUST run full verification (all 3 checks)
+        r0 = self.orch.run_round(tid)
+        self.assertFalse(r0["ok"])
+        self.assertEqual(r0["next_action"], "repair_available")
+        self.assertEqual(_drain_trace(), ["core", "api", "billing"])
+        v0 = r0["verification"]["report"]
+        self.assertEqual(v0["verification_mode"], "full")
+        self.assertTrue(v0["final_full_verified"])
+        self.assertEqual(v0["commands_executed"], 3)
+        self.assertEqual(v0["commands_omitted"], 0)
+        self.assertEqual(v0["incremental_policy"]["fallback_reason"], "no_prior_verified_checkpoint")
+
+        # Round 1 (Repair 1 — edits only api/handler.py, still fails api):
+        # Incremental Phase 1 runs ONLY api; core & billing are omitted_by_scope and MUST NOT execute!
+        r1 = self.orch.run_round(tid)
+        self.assertFalse(r1["ok"])
+        self.assertEqual(r1["next_action"], "repair_available")
+        self.assertEqual(_drain_trace(), ["api"])
+        v1 = r1["verification"]["report"]
+        self.assertEqual(v1["verification_mode"], "incremental_failed")
+        self.assertFalse(v1["final_full_verified"])
+        self.assertEqual(v1["commands_executed"], 1)
+        self.assertEqual(v1["commands_omitted"], 2)
+        # Strictly distinguish omitted commands from in-test skipped_tests
+        self.assertEqual(v1["skipped_tests_total"], 0)
+        self.assertEqual(v1["skipped_tests"], [])
+        checks_v1 = {c["name"]: c for c in v1["checks"]}
+        self.assertEqual(checks_v1["api"]["selection_status"], "executed")
+        self.assertEqual(checks_v1["core"]["selection_status"], "omitted_by_scope")
+        self.assertIsNone(checks_v1["core"]["passed"])
+        self.assertEqual(checks_v1["billing"]["selection_status"], "omitted_by_scope")
+        self.assertIsNone(checks_v1["billing"]["passed"])
+
+        # Round 2 (Repair 2 — fixes api/handler.py):
+        # Phase 1 runs api (passes) -> Phase 2 (Option A final full gate) runs omitted core & billing on same commit!
+        # Zero duplicate execution of api, 100% full acceptance before REVIEWING!
+        r2 = self.orch.run_round(tid)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["next_action"], "review_required")
+        self.assertEqual(_drain_trace(), ["api", "core", "billing"])
+        v2 = r2["verification"]["report"]
+        self.assertEqual(v2["verification_mode"], "incremental_then_full")
+        self.assertTrue(v2["final_full_verified"])
+        self.assertEqual(v2["commands_executed"], 3)
+        self.assertEqual(v2["commands_omitted"], 0)
+        checks_v2 = {c["name"]: c for c in v2["checks"]}
+        self.assertEqual(checks_v2["api"]["selection_phase"], "incremental")
+        self.assertEqual(checks_v2["core"]["selection_phase"], "final_full_gate")
+        self.assertEqual(checks_v2["billing"]["selection_phase"], "final_full_gate")
+
+        # Round 3 (Review Repair — edits ONLY core/util.py, breaking api indirectly):
+        # Indirect dependency graph (`api` depends_on `core`) MUST select both core AND api, while omitting billing!
+        self.orch.record_review(
+            tid,
+            verdict="request_changes",
+            summary="Refactor core factor",
+            issues=["core/util.py: adjust factor"],
+        )
+        r3 = self.orch.run_round(tid)
+        self.assertFalse(r3["ok"])
+        self.assertEqual(r3["next_action"], "repair_available")
+        self.assertEqual(_drain_trace(), ["core", "api"])
+        v3 = r3["verification"]["report"]
+        self.assertEqual(v3["verification_mode"], "incremental_failed")
+        self.assertEqual(v3["commands_executed"], 2)
+        self.assertEqual(v3["commands_omitted"], 1)
+        checks_v3 = {c["name"]: c for c in v3["checks"]}
+        self.assertIn("matched_delta:core/util.py", checks_v3["core"]["selection_reason"])
+        self.assertIn("transitive_dependency_of:core", checks_v3["api"]["selection_reason"])
+        self.assertEqual(checks_v3["billing"]["selection_status"], "omitted_by_scope")
+
+        # Round 4 (Repair — restores core/util.py AND modifies shared/settings.py in global_paths):
+        # Conservative fallback MUST trigger single-pass full verification of all 3 checks!
+        r4 = self.orch.run_round(tid)
+        self.assertTrue(r4["ok"])
+        self.assertEqual(r4["next_action"], "review_required")
+        self.assertEqual(_drain_trace(), ["core", "api", "billing"])
+        v4 = r4["verification"]["report"]
+        self.assertEqual(v4["verification_mode"], "full")
+        self.assertTrue(v4["final_full_verified"])
+        self.assertEqual(v4["incremental_policy"]["fallback_reason"], "global_or_config_file_changed:shared/settings.py")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

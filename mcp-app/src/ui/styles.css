@@ -651,6 +651,16 @@ body {
   border-color: var(--fg);
 }
 
+.glyph-box.is-omitted {
+  border-style: dotted;
+  border-color: var(--muted);
+  color: var(--muted);
+}
+
+.check-row.is-omitted-row {
+  opacity: 0.72;
+}
+
 .check-info {
   min-width: 0;
 }
