@@ -22,14 +22,7 @@ from .checkpoints import (
     update_checkpoint_verification,
 )
 from .codex_runner import (
-    BUILD_CHECKPOINT_INSTRUCTIONS,
     CodexRunOutcome,
-    build_build_prompt,
-    build_codex_prompt,
-    build_replan_prompt,
-    build_retry_prompt,
-    build_review_repair_prompt,
-    build_verify_repair_prompt,
     check_upstream_connectivity,
     classify_environment_exception,
     resolve_builder_writable_dirs,
@@ -37,7 +30,6 @@ from .codex_runner import (
     run_codex_exec,
 )
 from .config import (
-    ENFORCED_SANDBOX_MODE,
     ensure_default_global_config,
     get_codex_dev_home,
     load_config,
@@ -49,6 +41,21 @@ from .contract import (
     list_plan_versions,
     save_immutable_contract,
     verify_contract_integrity,
+)
+from .feedback import (
+    BUILD_CHECKPOINT_INSTRUCTIONS,
+    build_build_prompt,
+    build_replan_prompt,
+    build_retry_prompt,
+    build_review_repair_prompt,
+    build_verify_repair_prompt,
+    format_checkpoint_pointer,
+    format_env_retry_feedback,
+    format_execution_invariant_feedback,
+    format_invalid_challenge_feedback,
+    format_protocol_retry_feedback,
+    format_retained_work_summary,
+    format_verification_feedback,
 )
 from .model_discovery import load_or_discover_model_catalog
 from .models import (
@@ -232,47 +239,6 @@ def _stage_for_mode(execution_mode: str) -> str:
     }.get(execution_mode, "post_build")
 
 
-def _format_retained_work_summary(
-    checkpoints: list[dict[str, Any]],
-    diff_info: dict[str, Any] | None,
-    *,
-    rollback_note: str | None = None,
-) -> str:
-    active = [cp for cp in checkpoints if cp.get("status") == "active"]
-    lines: list[str] = []
-    if rollback_note:
-        lines.append(f"- Controlled rollback: {rollback_note}")
-    if active:
-        lines.append(f"- Retained active checkpoints ({len(active)}):")
-        for cp in active[-8:]:
-            lines.append(
-                f"  - `{cp['checkpoint_id']}` (`{str(cp['commit_sha'])[:10]}` | stage=`{cp['stage']}` "
-                f"| plan=v{cp.get('plan_version', 1)} | verify=`{cp.get('verification_status', 'unverified')}`): "
-                f"{str(cp.get('summary') or '')[:140]}"
-            )
-    else:
-        lines.append("- Retained active checkpoints: none (worktree is at base commit).")
-    if isinstance(diff_info, dict) and int(diff_info.get("files_changed_count", 0)) > 0:
-        files = [str(f["path"]) for f in (diff_info.get("files") or []) if isinstance(f, dict) and f.get("path")]
-        lines.append(
-            f"- Cumulative retained diff vs base: {diff_info['files_changed_count']} file(s) "
-            f"(+{diff_info.get('total_insertions', 0)}/-{diff_info.get('total_deletions', 0)}): "
-            + ", ".join(f"`{p}`" for p in files[:25])
-        )
-    return "\n".join(lines)
-
-
-def _format_checkpoint_pointer(checkpoints: list[dict[str, Any]], base_commit: str) -> str:
-    latest = get_latest_active_checkpoint(checkpoints)
-    if latest:
-        return (
-            f"`{latest['checkpoint_id']}` @ `{str(latest['commit_sha'])[:12]}` "
-            f"(plan=v{latest.get('plan_version', 1)}, stage={latest.get('stage')}, "
-            f"verify={latest.get('verification_status')})"
-        )
-    return f"base @ `{base_commit[:12]}` (no checkpoints yet)"
-
-
 def _check_post_execution_invariants(
     structured_result: dict[str, Any] | None,
     diff_stats: dict[str, Any] | None,
@@ -317,151 +283,6 @@ def _check_post_execution_invariants(
         )
 
     return (None, None)
-
-
-def _format_protocol_retry_feedback(
-    validation_report: dict[str, Any] | None,
-    *,
-    changed_files: list[str],
-) -> str:
-    """Format concise, factual protocol retry context when Builder structured output failed schema/consistency validation."""
-    errors = list((validation_report or {}).get("errors") or [])
-    source_err = str((validation_report or {}).get("source_error") or "invalid_builder_result")
-    lines = [
-        f"- Previous attempt exited 0, but its final structured JSON result failed strict schema/consistency validation (`{source_err}`).",
-        "- This is a communication protocol retry (Repair/Replan quotas were NOT consumed; model, effort, and sandbox permissions are unchanged).",
-    ]
-    if errors:
-        lines.append("- Validation error(s) that MUST be resolved in your final JSON response:")
-        for err in errors[:10]:
-            lines.append(f"  - {err}")
-    if changed_files:
-        lines.append(
-            "- Existing worktree edits were preserved: "
-            + ", ".join(f"`{p}`" for p in changed_files[:20])
-        )
-    lines.extend(
-        [
-            "- Inspect the current worktree, preserve valid edits, finish any remaining required work, and emit a final response strictly conforming to the JSON output schema.",
-            "- Required top-level fields: `status`, `summary`, `files_changed`, `commands_run`, `acceptance_criteria_status`, `risks_or_notes`, `error_type`, `error_detail`, `plan_challenge` (no extra keys, no missing fields).",
-            "- Ensure logical consistency: use `error_type: \"none\"` and `plan_challenge: null` for `completed` / `ready_for_verify` / `build_checkpoint`; use `error_type: \"plan_defect\"` and a non-null `plan_challenge` object ONLY when `status: \"plan_challenge\"`.",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _format_env_retry_feedback(
-    env_exc: dict[str, Any],
-    *,
-    changed_files: list[str],
-    writable_dirs: list[str],
-    network_access: bool,
-) -> str:
-    """Format concise, factual context for the single non-escalating environment retry."""
-    lines = [
-        f"- Previous attempt failed due to environment/sandbox constraint (`{env_exc.get('kind')}`): {env_exc.get('detail')}",
-        f"- Sandbox permissions remain locked (`{ENFORCED_SANDBOX_MODE}`, network_access={'enabled' if network_access else 'disabled (offline)'}).",
-        "- Writable directories: " + ", ".join(f"`{d}`" for d in writable_dirs),
-    ]
-    failed_cmds = env_exc.get("failed_commands") or []
-    if failed_cmds:
-        lines.append("- Failed command(s) from previous attempt:")
-        for item in failed_cmds[:5]:
-            lines.append(
-                f"  - `{item.get('command')}` (exit={item.get('exit_code')}): {str(item.get('summary') or '')[:200]}"
-            )
-    if changed_files:
-        lines.append(
-            "- Existing worktree edits were preserved: "
-            + ", ".join(f"`{p}`" for p in changed_files[:20])
-        )
-    lines.extend(
-        [
-            "- Keep valid existing edits in the worktree.",
-            "- Do NOT repeat unpermitted operations outside your writable directories or network boundary.",
-            "- If the PLAN and specified Builder Checks can be completed cleanly within these boundaries, finish and return `status: \"ready_for_verify\"` or `status: \"completed\"` with `error_type: \"none\"`.",
-            "- If a required dependency or specified Builder Check genuinely cannot execute inside this sandbox, stop immediately and return `status: \"blocked\"` with the exact `error_type` and `error_detail`.",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def _format_execution_invariant_feedback(
-    failure_category: str,
-    reason: str,
-    *,
-    structured_result: dict[str, Any] | None,
-    target_files: list[str] | None,
-    repair_round: int,
-) -> str:
-    lines = [
-        f"# Execution Invariant Feedback (Before Repair Round {repair_round})",
-        "",
-        f"The previous Builder round was rejected before verification (`{failure_category}`): {reason}",
-        "",
-        "## Required Action",
-        "- Implement the complete immutable PLAN.md contract inside the isolated worktree in this round.",
-        "- Do NOT stop early, do NOT return `status: \"partial\"`, and do NOT exit without editing the required files.",
-        "- Run the sandbox-safe Builder Checks after completing your edits, then return `status: \"ready_for_verify\"` or `status: \"completed\"`.",
-        "",
-    ]
-    unmet = [
-        item
-        for item in ((structured_result or {}).get("acceptance_criteria_status") or [])
-        if isinstance(item, dict) and item.get("met") is False
-    ]
-    if unmet:
-        lines.append("## Unmet Acceptance Criteria From Previous Attempt")
-        for item in unmet[:15]:
-            crit = str(item.get("criterion") or "").strip()
-            ev = str(item.get("evidence") or "").strip()
-            if crit:
-                lines.append(f"- {crit}" + (f" — {ev}" if ev else ""))
-        lines.append("")
-    if target_files:
-        lines.append("## Declared Target Files")
-        lines.extend(f"- `{tf}`" for tf in target_files[:30])
-        lines.append("")
-    return "\n".join(lines).strip() + "\n"
-
-
-def _format_verification_feedback(report: dict[str, Any], repair_round: int) -> str:
-    lines = [
-        f"# Verification Feedback (Before Repair Round {repair_round})",
-        "",
-        "Independent verification failed. Fix all issues below without weakening tests or altering the immutable plan contract.",
-        "",
-    ]
-    ver_mode = str(report.get("verification_mode") or "full")
-    omitted = [c for c in (report.get("checks") or []) if c.get("selection_status") == "omitted_by_scope"]
-    if ver_mode == "incremental_failed" and omitted:
-        lines.append(
-            f"- **Incremental Verification Scope**: Ran {report.get('commands_executed', 0)}/{report.get('commands_total', 0)} "
-            f"impacted check(s) first and stopped fast on failure ({len(omitted)} unaffected check(s) deferred until final full acceptance)."
-        )
-        lines.append("")
-    if not report.get("contract_integrity", {}).get("valid", True):
-        lines.append(f"- **Contract Integrity Violation**: {report['contract_integrity'].get('reason')}")
-    for issue in report.get("diff_audit", {}).get("blocking_issues", []):
-        lines.append(f"- **Integrity Audit Blocking Issue** (`{issue.get('file')}`): {issue.get('message')}")
-    for chk in report.get("checks", []):
-        if chk.get("executed", True) and not chk.get("passed"):
-            lines.append(f"## Failed Check: `{chk['name']}` (`{chk['command']}`, exit={chk['exit_code']})")
-            log_refs: list[str] = []
-            if chk.get("stdout_log_path"):
-                log_refs.append(f"stdout=`{chk['stdout_log_path']}`")
-            if chk.get("stderr_log_path"):
-                log_refs.append(f"stderr=`{chk['stderr_log_path']}`")
-            if log_refs:
-                lines.append(f"- Full logs: {', '.join(log_refs)}")
-            stdout_body = str(chk.get("stdout_excerpt") or (chk.get("stdout_tail") or "")[-1500:]).strip()
-            stderr_body = str(chk.get("stderr_excerpt") or (chk.get("stderr_tail") or "")[-1500:]).strip()
-            if stdout_body:
-                lines.extend(["```text", stdout_body, "```"])
-            if stderr_body:
-                lines.extend(["```text", stderr_body, "```"])
-            lines.append("")
-    return "\n".join(lines).strip() + "\n"
 
 
 class Orchestrator:
@@ -939,7 +760,7 @@ class Orchestrator:
                 state["replan_reason"] = replan_reason
                 checkpoints = load_checkpoints(tdir)
                 wt_diff = self._sync_diff_stats(state, Path(meta["worktree_path"]), meta["base_commit"])
-                state["retained_work_summary"] = _format_retained_work_summary(checkpoints, wt_diff)
+                state["retained_work_summary"] = format_retained_work_summary(checkpoints, wt_diff)
             else:
                 state["next_execution_mode"] = EXECUTION_MODE_BUILD
 
@@ -1476,7 +1297,7 @@ class Orchestrator:
                     return prim, fb
 
                 if mode == EXECUTION_MODE_VERIFY_REPAIR:
-                    cp_ptr = _format_checkpoint_pointer(checkpoints_before, meta["base_commit"])
+                    cp_ptr = format_checkpoint_pointer(checkpoints_before, meta["base_commit"])
                     prim = build_verify_repair_prompt(
                         task_name=meta["name"],
                         verification_feedback=feedback_text or "Independent verification failed. Inspect and fix all failures.",
@@ -1526,7 +1347,7 @@ class Orchestrator:
                         out_of_scope=out_of_scope or None,
                         acceptance_criteria=acceptance_criteria or None,
                         builder_checks=builder_checks or None,
-                        checkpoint_pointer=_format_checkpoint_pointer(checkpoints_before, meta["base_commit"]),
+                        checkpoint_pointer=format_checkpoint_pointer(checkpoints_before, meta["base_commit"]),
                         changed_files=cur_files or None,
                         plan_file_path=plan_path,
                     )
@@ -1536,7 +1357,7 @@ class Orchestrator:
                     retained = str(state.get("retained_work_summary") or "").strip()
                     if not retained:
                         wt_diff = inspect_worktree_changes(worktree_path, meta["base_commit"], include_diff=False)
-                        retained = _format_retained_work_summary(checkpoints_before, wt_diff)
+                        retained = format_retained_work_summary(checkpoints_before, wt_diff)
                     prim = build_replan_prompt(
                         task_name=meta["name"],
                         plan_text=plan_text,
@@ -1563,7 +1384,7 @@ class Orchestrator:
                 )
                 latest = get_latest_active_checkpoint(checkpoints_before)
                 if latest and latest["stage"] == "build_unit":
-                    prim += "\nContinue from the retained build units:\n" + _format_retained_work_summary(
+                    prim += "\nContinue from the retained build units:\n" + format_retained_work_summary(
                         checkpoints_before, state.get("diff_stats"),
                     )
                 return prim, None
@@ -1875,7 +1696,7 @@ class Orchestrator:
                         for f in (state.get("diff_stats") or {}).get("files", [])
                         if isinstance(f, dict) and f.get("path")
                     ]
-                    proto_fb = _format_protocol_retry_feedback(
+                    proto_fb = format_protocol_retry_feedback(
                         first_validation,
                         changed_files=changed_paths,
                     )
@@ -2067,7 +1888,7 @@ class Orchestrator:
                         for f in (state.get("diff_stats") or {}).get("files", [])
                         if isinstance(f, dict) and f.get("path")
                     ]
-                    env_fb = _format_env_retry_feedback(
+                    env_fb = format_env_retry_feedback(
                         first_env_exc,
                         changed_files=changed_paths,
                         writable_dirs=locked_writable_dirs,
@@ -2269,13 +2090,7 @@ class Orchestrator:
                         message=f"Rejected invalid plan_challenge without substantive evidence: {ch_err}",
                         details={"reason": ch_err},
                     )
-                    fb_invalid = (
-                        "# Invalid Plan Challenge Rejected by Framework\n\n"
-                        f"Your `status: \"plan_challenge\"` submission was rejected: {ch_err}\n\n"
-                        "## Required Action\n"
-                        "- Either complete the implementation according to the locked PLAN.md, OR\n"
-                        "- Re-submit `status: \"plan_challenge\"` with concrete file paths, symbol names, or command outputs proving a substantive PLAN defect.\n"
-                    )
+                    fb_invalid = format_invalid_challenge_feedback(ch_err)
                     atomic_write_text(tdir / "FEEDBACK.md", fb_invalid)
                     state["next_execution_mode"] = EXECUTION_MODE_RETRY
                     state["next_retry_prefer_resume"] = bool(outcome.thread_id)
@@ -2383,7 +2198,7 @@ class Orchestrator:
                     next_round = repair_round + 1
                     state["repair_round"] = next_round
                     quotas["verify_repair_count"] = cur_verify_repairs + 1
-                    fb_text = _format_execution_invariant_feedback(
+                    fb_text = format_execution_invariant_feedback(
                         inv_category,
                         inv_reason,
                         structured_result=outcome.structured_result,
@@ -2923,7 +2738,7 @@ class Orchestrator:
                 quotas["verify_repair_count"] = next_verify
                 state["verify_repair_streak"] = next_streak
                 state["next_execution_mode"] = EXECUTION_MODE_VERIFY_REPAIR
-                fb_text = _format_verification_feedback(report, next_verify)
+                fb_text = format_verification_feedback(report, next_verify)
                 atomic_write_text(tdir / "FEEDBACK.md", fb_text)
                 self.store.transition(
                     tid,
@@ -3591,7 +3406,7 @@ class Orchestrator:
             plan_ver = int(contract["plan_version"])
             all_cps = load_checkpoints(tdir)
             wt_diff = self._sync_diff_stats(state, wt, meta["base_commit"])
-            retained_summary = _format_retained_work_summary(all_cps, wt_diff, rollback_note=rollback_note)
+            retained_summary = format_retained_work_summary(all_cps, wt_diff, rollback_note=rollback_note)
             atomic_write_text(tdir / "RETAINED_WORK.md", retained_summary + "\n")
 
             quotas["replan_count"] = cur_replans + 1
