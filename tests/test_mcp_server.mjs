@@ -7,9 +7,10 @@
  *  - resources/read (`ui://codex-dev/monitor.html`, MIME `text/html;profile=mcp-app`)
  *  - Initial Page default on `open_monitor({})` + explicit task inspection on `open_monitor({ task_id })`
  *  - `refresh_model_catalog` & `update_builder_model_policy` (persistence, running-task isolation, strict validation)
+ *  - A Monitor snapshot of files actually written by CLI execution and a protocol retry
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -49,6 +50,7 @@ writeFileSync(
     version: 1,
     codex_binary: `python3 ${resolve(__dirname, "mock_codex.py")}`,
     sandbox_mode: "workspace-write",
+    builder: { preflight_connectivity: false },
     model_policy: {
       mode: "auto",
       locked: false,
@@ -353,7 +355,47 @@ try {
   assert.equal(bigSc?.tasks?.length, 25);
   assert.ok(elapsedMs < 2000, `Expected fast bounded snapshot read, took ${elapsedMs}ms`);
 
-  console.log(`  OK: MCP App server (${serverPath}) passed all protocol, read-only, aux_pane, UI resource, tail-read, and live state checks (${elapsedMs}ms).`);
+  // 9. Poll a real task after the CLI has executed a Builder round and protocol retry.
+  const cliRepo = join(tempHome, "cli-repo");
+  mkdirSync(cliRepo);
+  const git = (...args) => execFileSync("git", args, { cwd: cliRepo, stdio: "pipe" });
+  git("init", "-b", "main");
+  writeFileSync(join(cliRepo, "calc.py"), "def add(a, b):\n    return a + b\n");
+  git("add", "calc.py");
+  git("-c", "user.name=MCP Test", "-c", "user.email=mcp@example.com", "commit", "-m", "Fixture");
+  const runCli = (...args) => JSON.parse(execFileSync("python3", ["-m", "codex_dev.cli", ...args], {
+    encoding: "utf-8",
+    env: {
+      ...process.env,
+      CODEX_DEV_HOME: tempHome,
+      CODEX_DEV_DISABLE_AUTO_DISCOVERY: "1",
+      PYTHONPATH: join(repoRoot, "src"),
+      MOCK_CODEX_SCENARIO: "invalid_schema_once_then_valid",
+      MOCK_CODEX_RECORD_FILE: join(tempHome, "cli-builder-attempts.json"),
+    },
+  }));
+  const cliTask = runCli("init", "--name", "CLI execution snapshot", "--repo", cliRepo).task.task_id;
+  const plan = "# Add multiply()\n\n## Target Files\n- `calc.py`\n";
+  assert.equal(runCli("plan", "--task-id", cliTask, "--plan-text", plan).state.status, "PLANNED");
+  const executed = runCli("execute", "--task-id", cliTask, "--timeout", "30");
+  assert.equal(executed.ok, true);
+  assert.equal(executed.state.status, "VERIFYING");
+  assert.equal(executed.state.protocol_retry_count, 1);
+  assert.equal(executed.state.quotas.verify_repair_count, 0);
+
+  const actual = await rpc(13, "tools/call", { name: "get_monitor_snapshot", arguments: { task_id: cliTask } });
+  const snapshot = actual.result?.structuredContent;
+  assert.equal(snapshot?.task?.task_id, cliTask);
+  assert.deepEqual(snapshot.state, executed.state);
+  assert.equal(snapshot.checkpoints.at(-1)?.checkpoint_id, executed.checkpoint.checkpoint_id);
+  assert.equal(snapshot.result?.diff_cross_check?.has_discrepancy, false);
+  const expectedTypes = [
+    "builder_started", "protocol_retry_started", "protocol_retry_succeeded", "checkpoint_created", "builder_completed",
+  ];
+  const executionTypes = snapshot.events.map((event) => event.type).filter((type) => expectedTypes.includes(type));
+  assert.deepEqual(executionTypes, expectedTypes);
+
+  console.log(`  OK: MCP App server (${serverPath}) passed protocol, read-only, UI, bounded polling, and CLI execution snapshot checks (${elapsedMs}ms tail read).`);
 } finally {
   child.kill();
   rmSync(tempHome, { recursive: true, force: true });
