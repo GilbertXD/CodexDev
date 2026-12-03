@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -500,7 +501,7 @@ def format_env_retry_feedback(
     env_exc: dict[str, Any],
     *,
     changed_files: list[str],
-    writable_dirs: list[str],
+    writable_dirs: Sequence[str],
     network_access: bool,
 ) -> str:
     """Format concise, factual context for the single non-escalating environment retry."""

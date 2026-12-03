@@ -71,6 +71,14 @@ class RoundContext:
     active_grace_sec: int
 
 
+def get_changed_paths(diff_stats: dict[str, Any] | None) -> list[str]:
+    return [
+        str(f["path"])
+        for f in (diff_stats or {}).get("files", [])
+        if isinstance(f, dict) and f.get("path")
+    ]
+
+
 def sync_diff_stats(state: dict[str, Any], worktree_path: Path, base_commit: str) -> dict[str, Any] | None:
     try:
         diff_info = inspect_worktree_changes(worktree_path, base_commit, include_diff=False)
@@ -423,11 +431,7 @@ class BuilderSessionRunner:
             return prim, fb
 
         if mode == EXECUTION_MODE_REVIEW_REPAIR:
-            cur_files = [
-                str(f["path"])
-                for f in (state.get("diff_stats") or {}).get("files", [])
-                if isinstance(f, dict) and f.get("path")
-            ]
+            cur_files = get_changed_paths(state.get("diff_stats"))
             prim = build_review_repair_prompt(
                 task_name=task_name,
                 review_feedback=feedback_text or "Address all requested code review changes.",
