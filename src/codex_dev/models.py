@@ -162,16 +162,89 @@ def get_model_supported_efforts(
     model_id: str,
     cached_models: list[dict[str, Any]] | None = None,
 ) -> list[str] | None:
-    """Return allowed efforts supported by model_id from discovered catalog, or None if unknown."""
+    """Return allowed efforts supported by model_id from discovered catalog.
+
+    Three-state contract:
+      - Non-empty list: explicitly supported allowed efforts
+      - Empty list `[]`: source explicitly declared effort metadata, but none are allowed
+      - `None`: capability unknown (model missing from catalog or source omitted effort metadata)
+    """
     item = _catalog_entry(model_id, cached_models)
-    if not item or not isinstance(item.get("supported_efforts"), list):
+    if not item:
+        return None
+    if item.get("efforts_known") is False or item.get("supported_efforts") is None:
+        return None
+    if not isinstance(item.get("supported_efforts"), list):
         return None
     filtered = [
         str(e).strip().lower()
         for e in item["supported_efforts"]
         if isinstance(e, str) and str(e).strip().lower() in ALLOWED_EFFORTS
     ]
-    return [e for e in ALLOWED_EFFORTS if e in filtered] if filtered else None
+    return [e for e in ALLOWED_EFFORTS if e in filtered]
+
+
+def _select_auto_model(
+    config: dict[str, Any],
+    complexity: str,
+    *,
+    authorized: list[str],
+    cached_models: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Single source of truth for Auto-mode initial model selection (shared by preview, init, and scope promotion)."""
+    policy = config.get("model_policy") or {}
+    eff_complexity = complexity if complexity in VALID_COMPLEXITIES else "medium"
+    routing = policy.get("complexity_routing") or {}
+    routed = str(routing.get(eff_complexity) or "").strip() or None if isinstance(routing, dict) else None
+    if routed and authorized and routed not in authorized:
+        routed = None
+    if routed:
+        return routed
+
+    persisted_model = str(policy.get("default_model") or "").strip() or None
+    valid_def = persisted_model if (persisted_model and (not authorized or persisted_model in authorized)) else None
+    cat_def = _catalog_default_id(cached_models)
+    base_default = valid_def or cat_def or (authorized[0] if authorized else None)
+
+    if eff_complexity == "high":
+        cat_hi = next((m for m in authorized if m != base_default), base_default) if authorized else base_default
+        return cat_hi or base_default
+    return base_default
+
+
+def _select_auto_route(
+    config: dict[str, Any],
+    complexity: str,
+    *,
+    authorized: list[str],
+    cached_models: list[dict[str, Any]] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Single source of truth for Auto-mode (model, reasoning_effort, clamp_note) selection."""
+    policy = config.get("model_policy") or {}
+    eff_complexity = complexity if complexity in VALID_COMPLEXITIES else "medium"
+    chosen_model = _select_auto_model(config, eff_complexity, authorized=authorized, cached_models=cached_models)
+    max_auto = _normalize_max_auto_effort(policy.get("max_auto_effort", "xhigh"))
+    raw_effort_map = policy.get("effort_by_complexity")
+    raw_tier_val = raw_effort_map.get(eff_complexity) if isinstance(raw_effort_map, dict) else None
+    raw_effort = (
+        raw_tier_val.strip().lower()
+        if isinstance(raw_tier_val, str) and raw_tier_val.strip()
+        else DEFAULT_EFFORT_BY_COMPLEXITY[eff_complexity]
+    )
+    if not chosen_model:
+        eff_val, note = validate_reasoning_effort(raw_effort, max_effort=max_auto, clamp=True)
+        return None, eff_val, note
+    try:
+        eff_val, note = validate_reasoning_effort(
+            raw_effort,
+            model_id=chosen_model,
+            cached_models=cached_models,
+            max_effort=max_auto,
+            clamp=True,
+        )
+        return chosen_model, eff_val, note
+    except InvalidModelError as exc:
+        return chosen_model, None, str(exc)
 
 
 def summarize_model_policy_state(
@@ -189,24 +262,24 @@ def summarize_model_policy_state(
     selectable = get_authorized_models(config, catalog_models=models)
     catalog_ids = {str(m.get("id") or m.get("slug") or "").strip() for m in models if isinstance(m, dict)}
     routing = policy.get("complexity_routing") or {}
-    eff_map = policy.get("effort_by_complexity") or {}
-    max_auto = _normalize_max_auto_effort(policy.get("max_auto_effort", "xhigh"))
-    cat_default = _catalog_default_id(models) or (selectable[0] if selectable else None)
-    cat_high = selectable[1] if (len(selectable) > 1 and selectable[0] == cat_default) else (selectable[0] if selectable else cat_default)
-    valid_def = default_model if (default_model and (not selectable or default_model in selectable)) else None
 
-    auto_preview: dict[str, dict[str, str | None]] = {}
+    auto_preview: dict[str, dict[str, Any]] = {}
     for tier in ("low", "medium", "high"):
-        rm = str(routing.get(tier) or "").strip() if isinstance(routing, dict) else ""
-        chosen_m = rm if (rm and (not selectable or rm in selectable)) else (cat_high if tier == "high" else (valid_def or cat_default))
-        raw_e = str(eff_map.get(tier) or DEFAULT_EFFORT_BY_COMPLEXITY[tier]).strip().lower() if isinstance(eff_map, dict) else DEFAULT_EFFORT_BY_COMPLEXITY[tier]
-        eff_val, _ = validate_reasoning_effort(raw_e, model_id=chosen_m, cached_models=models, max_effort=max_auto, clamp=True) if chosen_m else (DEFAULT_EFFORT_BY_COMPLEXITY[tier], None)
-        auto_preview[tier] = {"model": chosen_m, "effort": eff_val}
+        chosen_m, chosen_e, _ = _select_auto_route(config, tier, authorized=selectable, cached_models=models)
+        sup = get_model_supported_efforts(chosen_m, models) if chosen_m else None
+        auto_preview[tier] = {
+            "model": chosen_m,
+            "effort": chosen_e,
+            "efforts_known": (sup is not None) if chosen_m else False,
+        }
 
     warnings: list[str] = []
+    conflicts = [str(c) for c in (config.get("_model_policy_conflicts") or []) if str(c).strip()]
+    warnings.extend(conflicts)
     stale_models: list[str] = []
     locked_missing = False
     effort_unsupported = False
+    effort_unknown = False
 
     if catalog.get("status") in {"error", "stale_error", "fallback"} and catalog.get("last_error"):
         warnings.append(str(catalog["last_error"]))
@@ -224,21 +297,72 @@ def summarize_model_policy_state(
                 stale_models.append(rm)
         if (mode == "manual" or effort_locked) and default_model and default_model in catalog_ids:
             sup = get_model_supported_efforts(default_model, models)
-            if reasoning_effort not in ALLOWED_EFFORTS or (sup and reasoning_effort not in sup):
+            if sup is None:
+                effort_unknown = True
+                warnings.append(
+                    f"Model '{default_model}' does not advertise supported reasoning efforts; effort capability is unverified."
+                )
+            elif reasoning_effort not in ALLOWED_EFFORTS or reasoning_effort not in sup:
                 effort_unsupported = True
                 warnings.append(f"Configured reasoning_effort '{reasoning_effort}' is unsupported for '{default_model}'.")
     elif locked or mode == "manual":
         locked_missing = bool(default_model)
+        if locked_missing:
+            warnings.append(
+                f"Locked/selected model '{default_model}' cannot be verified because no discovered catalog is available."
+            )
 
     return {
         "auto_preview": auto_preview,
         "health": {
-            "healthy": not locked_missing and not effort_unsupported and catalog.get("status") != "error",
+            "healthy": (
+                not locked_missing
+                and not effort_unsupported
+                and not conflicts
+                and catalog.get("status") != "error"
+            ),
             "locked_model_missing": locked_missing,
             "locked_effort_unsupported": effort_unsupported,
+            "effort_capability_unknown": effort_unknown,
+            "conflicts": conflicts,
             "stale_models": stale_models,
             "warnings": warnings,
         },
+    }
+
+
+def build_model_config_snapshot(
+    config: dict[str, Any],
+    catalog: dict[str, Any],
+) -> dict[str, Any]:
+    """Build canonical model_config snapshot consumed by CLI, MCP Server, and Sidebar UI."""
+    models = list(catalog.get("models") or [])
+    policy = config.get("model_policy") or {}
+    summary = summarize_model_policy_state(config, catalog)
+    mode = "manual" if str(policy.get("mode") or "auto").strip().lower() == "manual" else "auto"
+    default_model = str(policy.get("default_model") or "").strip() or None
+    reasoning_effort = str(policy.get("reasoning_effort") or "medium").strip().lower()
+    source_updated_at = catalog.get("source_updated_at") or catalog.get("fetched_at")
+    return {
+        "catalog_source": str(catalog.get("source") or "none"),
+        "catalog_status": str(catalog.get("status") or ("ok" if models else "empty")),
+        "source_updated_at": source_updated_at,
+        "fetched_at": source_updated_at,
+        "attempted_at": catalog.get("attempted_at"),
+        "stale_catalog": bool(catalog.get("stale_catalog", False)),
+        "last_error": catalog.get("last_error"),
+        "models": models,
+        "policy": {
+            "mode": mode,
+            "default_model": default_model,
+            "locked": bool(policy.get("locked", False)),
+            "reasoning_effort": reasoning_effort,
+            "effort_locked": bool(policy.get("effort_locked", False)),
+        },
+        "auto_preview": summary["auto_preview"],
+        "health": summary["health"],
+        "warnings": list(summary["health"]["warnings"]),
+        "locked_model_missing": bool(summary["health"]["locked_model_missing"]),
     }
 
 
@@ -289,13 +413,15 @@ def validate_global_model_policy_update(
     else:
         cur_e = str(cur.get("reasoning_effort") or "medium").strip().lower()
         chosen_e = cur_e if cur_e in ALLOWED_EFFORTS else "medium"
+    eff_locked_auto = False if locked is None else bool(locked)
+    eff_effort_locked_auto = False if effort_locked is None else bool(effort_locked)
     out = {
         "mode": "auto",
         "default_model": chosen_def,
-        "locked": False,
-        "allow_escalation": True,
+        "locked": eff_locked_auto,
+        "allow_escalation": not eff_locked_auto,
         "reasoning_effort": chosen_e,
-        "effort_locked": False,
+        "effort_locked": eff_effort_locked_auto,
     }
     if selectable:
         out["authorized_models"] = selectable
@@ -376,7 +502,12 @@ def validate_reasoning_effort(
             cand = cap
 
     supported = get_model_supported_efforts(model_id, cached_models) if model_id else None
-    if supported:
+    if supported is not None:
+        if not supported:
+            raise InvalidModelError(
+                f"Model '{model_id}' does not support any allowed reasoning effort "
+                f"(allowed: {', '.join(ALLOWED_EFFORTS)}; permanently disabled: {', '.join(sorted(DISALLOWED_EFFORTS))})."
+            )
         if cand not in supported:
             if not clamp:
                 raise InvalidModelError(
@@ -403,66 +534,92 @@ def resolve_task_model_policy(
     lock_effort: bool | None = None,
     cached_models: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build and validate a task-level 2D (model, reasoning_effort) policy snapshot."""
+    """Build and validate a task-level 2D (model, reasoning_effort) policy snapshot.
+
+    Three independent dimensions:
+      - `mode` (`auto` | `manual`): decides initial model selection only.
+      - `locked` (Model Lock): controls whether subsequent model changes/escalation are permitted.
+      - `effort_locked` (Effort Lock): controls whether subsequent effort changes/escalation are permitted.
+
+    Precedence:
+      Global human hard lock > Current conversation explicit args > Sidebar global default > Auto routing.
+    """
+    conflicts = [str(c) for c in (config.get("_model_policy_conflicts") or []) if str(c).strip()]
+    if conflicts:
+        raise InvalidModelError("Model policy configuration conflict: " + "; ".join(conflicts))
+
     policy = config.get("model_policy") or {}
     eff_complexity = complexity if complexity in VALID_COMPLEXITIES else "medium"
     authorized = get_authorized_models(config, catalog_models=cached_models)
 
+    persisted_mode = str(policy.get("mode") or "auto").strip().lower()
     persisted_model_locked = bool(policy.get("locked", False))
     persisted_effort_locked = bool(policy.get("effort_locked", False))
     persisted_model = str(policy.get("default_model") or "").strip() or None
     persisted_effort = str(policy.get("reasoning_effort") or "").strip().lower() or None
+    req_model = requested_model.strip() if isinstance(requested_model, str) and requested_model.strip() else None
+    req_effort = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
 
+    auto_routed_effort: str | None = None
+    auto_routed_note: str | None = None
+
+    # 1) Model dimension (Global hard lock > Conversation explicit > Sidebar default > Auto route)
     if persisted_model_locked:
         if not persisted_model:
             raise InvalidModelError("Builder model is locked in user config, but default_model is empty.")
-        if mode is not None and mode != "manual":
-            raise InvalidModelError(f"Builder model is manually locked to '{persisted_model}'; cannot override mode to '{mode}'.")
+        if mode is not None and mode != persisted_mode:
+            raise InvalidModelError(
+                f"Builder model is manually locked to '{persisted_model}' (mode='{persisted_mode}'); cannot override mode to '{mode}'."
+            )
         if locked is False:
             raise InvalidModelError(f"Builder model is manually locked to '{persisted_model}'; Planner cannot unlock it.")
-        if requested_model and requested_model.strip() != persisted_model:
+        if req_model and req_model != persisted_model:
             raise InvalidModelError(
-                f"Builder model is manually locked to '{persisted_model}'; Planner cannot override it to '{requested_model.strip()}'."
+                f"Builder model is manually locked to '{persisted_model}'; Planner cannot override it to '{req_model}'."
             )
         eff_mode, eff_locked, allow_escalation = "manual", True, False
         chosen = validate_model_id(persisted_model, config, catalog_models=cached_models)
         reason = f"User-locked manual model '{chosen}' enforced for entire task."
-    else:
-        eff_mode = ("manual" if mode is None else mode) if requested_model else (mode or str(policy.get("mode") or "auto"))
+    elif req_model is not None:
+        eff_mode = "manual" if mode is None else mode
         if eff_mode not in VALID_MODES:
             raise InvalidModelError(f"Invalid model policy mode '{eff_mode}'; expected 'auto' or 'manual'.")
+        # Explicit chat model defaults to locked; user explicitly passing --no-lock-model (locked=False) unlocks it.
+        eff_locked = True if locked is None else bool(locked)
+        allow_escalation = not eff_locked
+        chosen = validate_model_id(req_model, config, catalog_models=cached_models)
+        reason = (
+            f"Manual model '{chosen}' locked for entire task."
+            if eff_locked
+            else f"Manual model '{chosen}' selected (escalation allowed)."
+        )
+    else:
+        eff_mode = mode if mode is not None else persisted_mode
+        if eff_mode not in VALID_MODES:
+            raise InvalidModelError(f"Invalid model policy mode '{eff_mode}'; expected 'auto' or 'manual'.")
+        # Inherit sidebar/global lock state verbatim; NEVER force-lock an explicitly unlocked Manual default.
         eff_locked = bool(policy.get("locked", False)) if locked is None else bool(locked)
-        allow_escalation = bool(policy.get("allow_escalation", True)) and not eff_locked
+        allow_escalation = (not eff_locked) if locked is not None else (bool(policy.get("allow_escalation", True)) and not eff_locked)
 
         if eff_mode == "manual":
-            chosen = validate_model_id(requested_model or persisted_model, config, catalog_models=cached_models)
-            if locked is None:
-                eff_locked, allow_escalation = True, False
-            reason = f"Manual model '{chosen}' locked for entire task." if eff_locked else f"Manual model '{chosen}' selected by user."
-        else:
-            routing = policy.get("complexity_routing") or {}
-            routed = str(routing.get(eff_complexity) or "").strip() or None
-            if routed and authorized and routed not in authorized:
-                routed = None
-            def_cand = persisted_model if (persisted_model and (not authorized or persisted_model in authorized)) else None
-            cat_def = _catalog_default_id(cached_models)
-            cat_hi = authorized[1] if (len(authorized) > 1 and authorized[0] == cat_def) else (authorized[0] if authorized else cat_def)
-            candidate = (
-                requested_model
-                or routed
-                or (cat_hi if eff_complexity == "high" and not def_cand else None)
-                or def_cand
-                or cat_def
-                or (authorized[0] if authorized else None)
+            chosen = validate_model_id(persisted_model, config, catalog_models=cached_models)
+            reason = (
+                f"Manual model '{chosen}' locked for entire task."
+                if eff_locked
+                else f"Manual model '{chosen}' inherited from sidebar (escalation allowed)."
             )
-            chosen = validate_model_id(candidate, config, catalog_models=cached_models)
+        else:
+            auto_m, auto_routed_effort, auto_routed_note = _select_auto_route(
+                config, eff_complexity, authorized=authorized, cached_models=cached_models
+            )
+            chosen = validate_model_id(auto_m, config, catalog_models=cached_models)
             reason = f"Auto-selected verified model '{chosen}' for complexity='{eff_complexity}'."
 
     raw_esc_order = policy.get("escalation_order") or []
     escalation_order = [m for m in raw_esc_order if isinstance(m, str) and m in authorized]
     if chosen not in escalation_order and chosen in authorized:
         escalation_order.insert(0, chosen)
-    if eff_mode == "auto" and not raw_esc_order and len(authorized) >= 2:
+    if allow_escalation and not raw_esc_order and len(authorized) >= 2:
         for m in authorized:
             if m not in escalation_order:
                 escalation_order.append(m)
@@ -481,36 +638,50 @@ def resolve_task_model_policy(
         else:
             effort_by_complexity[tier] = default_val
 
+    # 2) Effort dimension (independent of mode/model-lock; Global hard lock > Conversation explicit > Sidebar/Auto)
     if persisted_effort_locked:
         if not persisted_effort:
             raise InvalidModelError("Builder reasoning_effort is locked in user config, but empty.")
         if lock_effort is False:
             raise InvalidModelError(f"Builder reasoning_effort is manually locked to '{persisted_effort}'; Planner cannot unlock it.")
-        if reasoning_effort is not None and reasoning_effort.strip().lower() != persisted_effort:
+        if req_effort is not None and req_effort != persisted_effort:
             raise InvalidModelError(
-                f"Builder reasoning_effort is manually locked to '{persisted_effort}'; Planner cannot override it to '{reasoning_effort.strip()}'."
+                f"Builder reasoning_effort is manually locked to '{persisted_effort}'; Planner cannot override it to '{req_effort}'."
             )
         chosen_effort, _ = validate_reasoning_effort(persisted_effort, model_id=chosen, cached_models=cached_models, clamp=False)
         eff_effort_locked = True
         effort_reason = f"user-locked reasoning_effort='{chosen_effort}'"
-    elif reasoning_effort is not None:
-        chosen_effort, _ = validate_reasoning_effort(reasoning_effort, model_id=chosen, cached_models=cached_models, clamp=False)
+    elif req_effort is not None:
+        chosen_effort, _ = validate_reasoning_effort(req_effort, model_id=chosen, cached_models=cached_models, clamp=False)
         eff_effort_locked = True if lock_effort is None else bool(lock_effort)
-        effort_reason = f"explicit reasoning_effort='{chosen_effort}'" + (" (locked)" if eff_effort_locked else "")
+        effort_reason = f"explicit reasoning_effort='{chosen_effort}'" + (" (locked)" if eff_effort_locked else " (escalation allowed)")
     else:
-        eff_effort_locked = False if lock_effort is None else bool(lock_effort)
-        entry = _catalog_entry(chosen, cached_models)
-        cand_effort = (
-            effort_by_complexity.get(eff_complexity) or str(policy.get("reasoning_effort") or "medium")
-            if eff_mode == "auto"
-            else str(policy.get("reasoning_effort") or (entry or {}).get("default_reasoning_effort") or "medium")
-        )
-        chosen_effort, clamp_note = validate_reasoning_effort(
-            cand_effort, model_id=chosen, cached_models=cached_models, max_effort=max_auto_effort, clamp=True
-        )
-        effort_reason = f"effort='{chosen_effort}'" + (f" for complexity='{eff_complexity}'" if eff_mode == "auto" else "")
-        if clamp_note:
-            effort_reason += f" ({clamp_note})"
+        eff_effort_locked = bool(policy.get("effort_locked", False)) if lock_effort is None else bool(lock_effort)
+        if eff_mode == "auto" and not eff_effort_locked:
+            if auto_routed_effort is not None:
+                chosen_effort, clamp_note = auto_routed_effort, auto_routed_note
+            else:
+                cand_effort = effort_by_complexity.get(eff_complexity) or str(policy.get("reasoning_effort") or "medium")
+                chosen_effort, clamp_note = validate_reasoning_effort(
+                    cand_effort, model_id=chosen, cached_models=cached_models, max_effort=max_auto_effort, clamp=True
+                )
+            effort_reason = f"effort='{chosen_effort}' for complexity='{eff_complexity}'"
+            if clamp_note:
+                effort_reason += f" ({clamp_note})"
+        else:
+            entry = _catalog_entry(chosen, cached_models)
+            cand_effort = (
+                persisted_effort
+                or (str((entry or {}).get("default_reasoning_effort") or "").strip().lower() or None)
+                or "medium"
+            )
+            chosen_effort, _ = validate_reasoning_effort(
+                cand_effort,
+                model_id=chosen,
+                cached_models=cached_models,
+                clamp=False,
+            )
+            effort_reason = f"effort='{chosen_effort}'" + (" (locked)" if eff_effort_locked else "")
 
     full_reason = f"{reason} [{effort_reason}]"
 
@@ -577,8 +748,8 @@ def select_model_for_round(
         current_effort_raw,
         model_id=validated_current,
         cached_models=cached_models,
-        max_effort=max_auto_effort,
-        clamp=True,
+        max_effort=None if effort_locked else max_auto_effort,
+        clamp=not effort_locked,
     )
 
     chosen_model = validated_current
@@ -597,17 +768,21 @@ def select_model_for_round(
         if validated != validated_current:
             model_escalated_from = validated_current
         reason_parts.append(f"Explicit per-round model override to '{validated}'.")
-    elif escalate and repair_round > 0 and mode == "auto" and allow_escalation:
-        esc_order = [m for m in (task_model_policy.get("escalation_order") or []) if m in task_allowed]
-        if validated_current in esc_order:
-            idx = esc_order.index(validated_current)
-            if idx + 1 < len(esc_order):
-                chosen_model = validate_model_id(esc_order[idx + 1], config, allowed_override=task_allowed or None)
-                model_escalated_from = validated_current
-                reason_parts.append(
-                    escalation_reason
-                    or f"Auto-escalated model from '{validated_current}' to '{chosen_model}' for repair round {repair_round}."
-                )
+    elif escalate and repair_round > 0 and allow_escalation:
+        nxt = _next_model(
+            validated_current,
+            task_model_policy,
+            config,
+            cached_models=cached_models,
+            required_effort=validated_current_effort if effort_locked else None,
+        )
+        if nxt:
+            chosen_model = nxt
+            model_escalated_from = validated_current
+            reason_parts.append(
+                escalation_reason
+                or f"Auto-escalated model from '{validated_current}' to '{chosen_model}' for repair round {repair_round}."
+            )
 
     chosen_effort = validated_current_effort
     effort_escalated_from: str | None = None
@@ -629,13 +804,13 @@ def select_model_for_round(
         chosen_effort = validated_eff
         reason_parts.append(f"Explicit per-round reasoning_effort override to '{chosen_effort}'.")
     else:
-        # Clamp current effort to chosen_model capabilities if model changed
+        # Strict validation when effort_locked=True (never auto-adjust locked effort); clamp only when unlocked
         chosen_effort, clamp_note = validate_reasoning_effort(
             validated_current_effort,
             model_id=chosen_model,
             cached_models=cached_models,
-            max_effort=max_auto_effort,
-            clamp=True,
+            max_effort=None if effort_locked else max_auto_effort,
+            clamp=not effort_locked,
         )
         if clamp_note:
             reason_parts.append(clamp_note)
@@ -645,24 +820,19 @@ def select_model_for_round(
         should_escalate_effort = (
             escalate
             and repair_round > 0
-            and mode == "auto"
             and not effort_locked
             and model_escalated_from is None
             and failure_category != "review_failure"
         )
         if should_escalate_effort:
-            supported = get_model_supported_efforts(chosen_model, cached_models)
-            effective_order = [e for e in effort_order if not supported or e in supported]
-            if chosen_effort in effective_order:
-                e_idx = effective_order.index(chosen_effort)
-                if e_idx + 1 < len(effective_order):
-                    next_effort = effective_order[e_idx + 1]
-                    effort_escalated_from = chosen_effort
-                    chosen_effort = next_effort
-                    reason_parts.append(
-                        f"Auto-escalated reasoning_effort from '{effort_escalated_from}' to '{chosen_effort}' "
-                        f"for repair round {repair_round} (failure={failure_category or 'unspecified'})."
-                    )
+            next_effort = _next_effort(chosen_effort, chosen_model, effort_order, cached_models)
+            if next_effort:
+                effort_escalated_from = chosen_effort
+                chosen_effort = next_effort
+                reason_parts.append(
+                    f"Auto-escalated reasoning_effort from '{effort_escalated_from}' to '{chosen_effort}' "
+                    f"for repair round {repair_round} (failure={failure_category or 'unspecified'})."
+                )
 
     if not reason_parts:
         if repair_round == 0:
@@ -798,13 +968,10 @@ def promote_policy_for_plan_scope(
     if COMPLEXITY_RANK.get(recommended, 0) <= COMPLEXITY_RANK[cur_comp]:
         return {"promoted": False}
 
-    routing = policy_cfg.get("complexity_routing") or {}
     authorized = _task_allowed_models(task_model_policy, config, cached_models)
     old_model = str(task_model_policy.get("current_model") or task_model_policy.get("initial_model") or "")
-    routed_high = routing.get(recommended)
-    if routed_high and authorized and routed_high not in authorized:
-        routed_high = None
-    cand_model = routed_high or old_model or policy_cfg.get("default_model") or (authorized[0] if authorized else None)
+    routed_model = _select_auto_model(config, recommended, authorized=authorized, cached_models=cached_models)
+    cand_model = routed_model or old_model or policy_cfg.get("default_model") or (authorized[0] if authorized else None)
     new_model = validate_model_id(cand_model, config, allowed_override=authorized or None)
 
     old_effort = str(
@@ -817,6 +984,10 @@ def promote_policy_for_plan_scope(
     effort_map = task_model_policy.get("effort_by_complexity") or DEFAULT_EFFORT_BY_COMPLEXITY
 
     if effort_locked:
+        # Strict validation: never auto-adjust locked effort; refuse promoting to an incompatible model
+        sup_new = get_model_supported_efforts(new_model, cached_models)
+        if sup_new is not None and old_effort not in sup_new:
+            return {"promoted": False}
         new_effort = old_effort
     else:
         cand_effort = str(effort_map.get(recommended) or old_effort)
@@ -874,7 +1045,9 @@ def _next_effort(
     cached_models: list[dict[str, Any]] | None = None,
 ) -> str | None:
     supported = get_model_supported_efforts(model_id, cached_models)
-    effective_order = [e for e in effort_order if not supported or e in supported]
+    if supported is not None and not supported:
+        return None
+    effective_order = [e for e in effort_order if supported is None or e in supported]
     if current_effort in effective_order:
         idx = effective_order.index(current_effort)
         if idx + 1 < len(effective_order):
@@ -887,13 +1060,19 @@ def _next_model(
     task_model_policy: dict[str, Any],
     config: dict[str, Any],
     cached_models: list[dict[str, Any]] | None = None,
+    required_effort: str | None = None,
 ) -> str | None:
     authorized = _task_allowed_models(task_model_policy, config, cached_models)
     esc_order = [m for m in (task_model_policy.get("escalation_order") or []) if m in authorized]
     if current_model in esc_order:
         idx = esc_order.index(current_model)
-        if idx + 1 < len(esc_order):
-            return validate_model_id(esc_order[idx + 1], config, allowed_override=authorized or None)
+        for candidate in esc_order[idx + 1 :]:
+            validated = validate_model_id(candidate, config, allowed_override=authorized or None)
+            if required_effort is not None:
+                sup = get_model_supported_efforts(validated, cached_models)
+                if sup is not None and required_effort not in sup:
+                    continue
+            return validated
     return None
 
 
@@ -947,8 +1126,8 @@ def select_execution_plan(
         current_effort_raw,
         model_id=current_model,
         cached_models=cached_models,
-        max_effort=max_auto_effort,
-        clamp=True,
+        max_effort=None if effort_locked else max_auto_effort,
+        clamp=not effort_locked,
     )
 
     session_tid = (
@@ -1034,8 +1213,14 @@ def select_execution_plan(
             )
     elif eff_mode == EXECUTION_MODE_REVIEW_REPAIR:
         session_strategy = "new"
-        if explicit_escalate and not override_model and policy_mode == "auto" and allow_escalation:
-            nxt = _next_model(current_model, task_model_policy, config, cached_models=cached_models)
+        if explicit_escalate and not override_model and allow_escalation:
+            nxt = _next_model(
+                current_model,
+                task_model_policy,
+                config,
+                cached_models=cached_models,
+                required_effort=current_effort if effort_locked else None,
+            )
             if nxt:
                 model_escalated_from = current_model
                 chosen_model = nxt
@@ -1047,8 +1232,8 @@ def select_execution_plan(
                 current_effort,
                 model_id=chosen_model,
                 cached_models=cached_models,
-                max_effort=max_auto_effort,
-                clamp=True,
+                max_effort=None if effort_locked else max_auto_effort,
+                clamp=not effort_locked,
             )
             if clamp_note:
                 reason_parts.append(clamp_note)
@@ -1077,8 +1262,8 @@ def select_execution_plan(
                         f"retaining same model '{chosen_model}' and effort '{chosen_effort}' for cache reuse."
                     )
             else:
-                # Round 2 (within resume_cap): Same model + escalate effort by 1 step
-                if override_effort is None and policy_mode == "auto" and not effort_locked:
+                # Round 2 (within resume_cap): Same model + escalate effort by 1 step (when effort unlocked)
+                if override_effort is None and not effort_locked:
                     nxt_eff = _next_effort(chosen_effort, chosen_model, effort_order, cached_models)
                     if nxt_eff:
                         effort_escalated_from = chosen_effort
@@ -1100,11 +1285,16 @@ def select_execution_plan(
             should_esc_model = (
                 (streak > resume_cap or explicit_escalate)
                 and not override_model
-                and policy_mode == "auto"
                 and allow_escalation
             )
             if should_esc_model:
-                nxt_m = _next_model(current_model, task_model_policy, config, cached_models=cached_models)
+                nxt_m = _next_model(
+                    current_model,
+                    task_model_policy,
+                    config,
+                    cached_models=cached_models,
+                    required_effort=current_effort if effort_locked else None,
+                )
                 if nxt_m:
                     model_escalated_from = current_model
                     chosen_model = nxt_m
@@ -1117,15 +1307,14 @@ def select_execution_plan(
                     current_effort,
                     model_id=chosen_model,
                     cached_models=cached_models,
-                    max_effort=max_auto_effort,
-                    clamp=True,
+                    max_effort=None if effort_locked else max_auto_effort,
+                    clamp=not effort_locked,
                 )
                 if clamp_note:
                     reason_parts.append(clamp_note)
                 if (
                     model_escalated_from is None
                     and streak >= 2
-                    and policy_mode == "auto"
                     and not effort_locked
                 ):
                     nxt_eff = _next_effort(chosen_effort, chosen_model, effort_order, cached_models)

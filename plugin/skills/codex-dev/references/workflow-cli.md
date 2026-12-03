@@ -6,7 +6,7 @@ All commands output structured JSON to stdout.
 ## Configuration & Models
 
 - `codex-dev config-init [--overwrite]` — Initialize `~/.codex-dev/config.json` from dynamically discovered Codex models (or local fallback).
-- `codex-dev models [--repo <path>] [--refresh]` — Show dynamically discovered models (`id`, `display_name`, `default_reasoning_effort`, `supported_efforts`), catalog status/source, active routing policy, and warnings.
+- `codex-dev models [--repo <path>] [--refresh | --no-refresh]` — Show dynamically discovered models (`id`, `display_name`, `default_reasoning_effort`, `supported_efforts`, `efforts_known`), catalog source/freshness, active routing preview, and health/conflict status.
 - `codex-dev model-policy [--mode auto|manual] [--model <id>] [--lock-model|--no-lock-model] [--reasoning-effort low|medium|high|xhigh] [--lock-effort|--no-lock-effort]` — Persist global default Builder `model_policy` in `~/.codex-dev/config.json` (applies to newly created tasks only; never alters running tasks).
 
 ## Task Lifecycle

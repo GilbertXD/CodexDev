@@ -12,9 +12,11 @@ import {
 } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
 import {
+  emptyModelConfigSnapshot,
   formatPlainTextSummary,
   getCodexDevHome,
-  readModelConfigSnapshot,
+  getModelConfigFilesStamp,
+  type ModelConfigSnapshot,
   readMonitorSnapshot,
 } from "./stateReader.js";
 
@@ -22,6 +24,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MONITOR_URI = "ui://codex-dev/monitor.html";
 
 let cachedHtml: { path: string; mtimeMs: number; text: string } | null = null;
+let cachedModelConfig: { home: string; stamp: string; value: ModelConfigSnapshot } | null = null;
+let modelConfigInFlight: Promise<ModelConfigSnapshot> | null = null;
 let bgDiscovery: Promise<void> | null = null;
 
 function runOrchestratorCli(args: string[], timeoutMs = 25000): Promise<Record<string, unknown>> {
@@ -74,11 +78,60 @@ function runOrchestratorCli(args: string[], timeoutMs = 25000): Promise<Record<s
   });
 }
 
-function maybeRefreshInBackground(): void {
+function extractModelConfig(cliDoc: Record<string, unknown>): ModelConfigSnapshot | null {
+  const mc = cliDoc?.model_config;
+  if (mc && typeof mc === "object") {
+    return mc as ModelConfigSnapshot;
+  }
+  return null;
+}
+
+function storeModelConfigCache(mc: ModelConfigSnapshot): ModelConfigSnapshot {
+  const home = getCodexDevHome();
+  cachedModelConfig = { home, stamp: getModelConfigFilesStamp(home), value: mc };
+  return mc;
+}
+
+async function getModelConfig(forceCli = false): Promise<ModelConfigSnapshot> {
+  const home = getCodexDevHome();
+  const stamp = getModelConfigFilesStamp(home);
+  if (!forceCli && cachedModelConfig && cachedModelConfig.home === home && cachedModelConfig.stamp === stamp) {
+    return cachedModelConfig.value;
+  }
+  if (!forceCli && modelConfigInFlight) {
+    return modelConfigInFlight;
+  }
+  const job = runOrchestratorCli(["models", "--no-refresh"], 10000)
+    .then((doc) => {
+      const mc = extractModelConfig(doc) || emptyModelConfigSnapshot("Orchestrator returned no model_config payload.");
+      return storeModelConfigCache(mc);
+    })
+    .catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      return cachedModelConfig && cachedModelConfig.home === home
+        ? cachedModelConfig.value
+        : emptyModelConfigSnapshot(`Failed to read Builder model config: ${msg}`);
+    })
+    .finally(() => {
+      if (modelConfigInFlight === job) {
+        modelConfigInFlight = null;
+      }
+    });
+  if (!forceCli) {
+    modelConfigInFlight = job;
+  }
+  return job;
+}
+
+function maybeRefreshInBackground(mc: ModelConfigSnapshot): void {
   if (process.env.CODEX_DEV_DISABLE_AUTO_DISCOVERY === "1" || bgDiscovery) return;
-  if (!readModelConfigSnapshot().stale_catalog) return;
-  bgDiscovery = runOrchestratorCli(["models", "--refresh"], 20000)
-    .then(() => undefined)
+  if (!mc.stale_catalog) return;
+  // Delegate TTL + failure backoff check to Python `codex-dev models` (no --refresh)
+  bgDiscovery = runOrchestratorCli(["models"], 20000)
+    .then((doc) => {
+      const updated = extractModelConfig(doc);
+      if (updated) storeModelConfigCache(updated);
+    })
     .catch(() => undefined)
     .finally(() => {
       bgDiscovery = null;
@@ -160,9 +213,10 @@ export function createMonitorServer(): McpServer {
       },
     },
     async (args: { task_id?: string }) => {
-      maybeRefreshInBackground();
+      const mc = await getModelConfig();
+      maybeRefreshInBackground(mc);
       // Lightweight initial snapshot so open_monitor responds immediately; UI polls full history via get_monitor_snapshot.
-      const snapshot = readMonitorSnapshot(args?.task_id, 40);
+      const snapshot = readMonitorSnapshot(args?.task_id, 40, mc);
       return {
         content: [
           {
@@ -200,7 +254,8 @@ export function createMonitorServer(): McpServer {
       },
     },
     async (args: { task_id?: string; events_limit?: number }) => {
-      const snapshot = readMonitorSnapshot(args?.task_id, args?.events_limit ?? 80);
+      const mc = await getModelConfig();
+      const snapshot = readMonitorSnapshot(args?.task_id, args?.events_limit ?? 80, mc);
       return {
         content: [
           {
@@ -226,18 +281,19 @@ export function createMonitorServer(): McpServer {
     },
     async () => {
       try {
-        await runOrchestratorCli(["models", "--refresh"], 25000);
-        const mc = readModelConfigSnapshot();
+        const doc = await runOrchestratorCli(["models", "--refresh"], 25000);
+        const mc = extractModelConfig(doc) ? storeModelConfigCache(extractModelConfig(doc)!) : await getModelConfig(true);
         return {
           content: [{ type: "text" as const, text: `Discovered ${mc.models.length} models (${mc.catalog_source}).` }],
           structuredContent: { ok: mc.catalog_status !== "error", model_config: mc } as unknown as Record<string, unknown>,
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const mc = await getModelConfig();
         return {
           isError: true,
           content: [{ type: "text" as const, text: `Model refresh failed: ${msg}` }],
-          structuredContent: { ok: false, error: msg, model_config: readModelConfigSnapshot() } as unknown as Record<string, unknown>,
+          structuredContent: { ok: false, error: msg, model_config: mc } as unknown as Record<string, unknown>,
         };
       }
     },
@@ -263,18 +319,19 @@ export function createMonitorServer(): McpServer {
       if (args.effort_locked === true) cliArgs.push("--lock-effort");
       else if (args.effort_locked === false) cliArgs.push("--no-lock-effort");
       try {
-        await runOrchestratorCli(cliArgs, 20000);
-        const mc = readModelConfigSnapshot();
+        const doc = await runOrchestratorCli(cliArgs, 20000);
+        const mc = extractModelConfig(doc) ? storeModelConfigCache(extractModelConfig(doc)!) : await getModelConfig(true);
         return {
           content: [{ type: "text" as const, text: `Saved Builder model policy (${mc.policy.mode}). Applies to new tasks only.` }],
           structuredContent: { ok: true, model_config: mc } as unknown as Record<string, unknown>,
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const mc = await getModelConfig();
         return {
           isError: true,
           content: [{ type: "text" as const, text: `Failed to update Builder model policy: ${msg}` }],
-          structuredContent: { ok: false, error: msg, model_config: readModelConfigSnapshot() } as unknown as Record<string, unknown>,
+          structuredContent: { ok: false, error: msg, model_config: mc } as unknown as Record<string, unknown>,
         };
       }
     },

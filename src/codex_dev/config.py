@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -182,9 +183,18 @@ def read_local_codex_hints(codex_home: Path | None = None) -> dict[str, Any]:
             pass
 
     cache_file = home / "models_cache.json"
+    cache_updated_at: str | None = None
     if cache_file.is_file():
         try:
+            st = cache_file.stat()
+            cache_updated_at = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
             raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("fetched_at"), str) and raw["fetched_at"].strip():
+                try:
+                    datetime.fromisoformat(raw["fetched_at"].strip().replace("Z", "+00:00"))
+                    cache_updated_at = raw["fetched_at"].strip()
+                except ValueError:
+                    pass
             models = raw.get("models", raw if isinstance(raw, list) else [])
             for item in models:
                 if not isinstance(item, dict):
@@ -192,20 +202,16 @@ def read_local_codex_hints(codex_home: Path | None = None) -> dict[str, Any]:
                 slug = item.get("slug")
                 vis = item.get("visibility", "list")
                 if isinstance(slug, str) and slug.strip() and vis == "list":
-                    cached_models.append(
-                        {
-                            "slug": slug.strip(),
-                            "display_name": str(item.get("display_name") or slug.strip()),
-                            "default_reasoning_level": item.get("default_reasoning_level"),
-                            "supported_efforts": [
-                                r.get("effort")
-                                for r in item.get("supported_reasoning_levels", [])
-                                if isinstance(r, dict)
-                                and isinstance(r.get("effort"), str)
-                                and r.get("effort").strip().lower() in ("low", "medium", "high", "xhigh")
-                            ],
-                        }
-                    )
+                    entry: dict[str, Any] = {
+                        "slug": slug.strip(),
+                        "display_name": str(item.get("display_name") or slug.strip()),
+                        "default_reasoning_level": item.get("default_reasoning_level"),
+                    }
+                    if isinstance(item.get("supported_reasoning_levels"), list):
+                        entry["supported_reasoning_levels"] = item["supported_reasoning_levels"]
+                    elif isinstance(item.get("supported_efforts"), list):
+                        entry["supported_efforts"] = item["supported_efforts"]
+                    cached_models.append(entry)
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -214,6 +220,7 @@ def read_local_codex_hints(codex_home: Path | None = None) -> dict[str, Any]:
         "default_effort": default_effort,
         "codex_cli_path": codex_cli_path,
         "cached_models": cached_models,
+        "cache_updated_at": cache_updated_at,
     }
 
 
@@ -234,6 +241,55 @@ def _resolve_repo_override(repo_overrides: Any, repo_path: Path) -> dict[str, An
     return None
 
 
+def _check_repo_hard_lock_conflicts(
+    global_mp: dict[str, Any],
+    layer_data: dict[str, Any],
+    source_label: str,
+) -> list[str]:
+    """Detect conflicts where a repo-level config attempts to override or unlock global human hard locks."""
+    layer_mp = layer_data.get("model_policy")
+    if not isinstance(layer_mp, dict):
+        return []
+    conflicts: list[str] = []
+
+    if bool(global_mp.get("locked", False)):
+        g_model = str(global_mp.get("default_model") or "").strip() or None
+        g_mode = str(global_mp.get("mode") or "manual").strip().lower()
+        if "locked" in layer_mp and not bool(layer_mp.get("locked")):
+            conflicts.append(
+                f"{source_label} attempts to unlock model_policy.locked, conflicting with global human model lock ('{g_model or ''}')."
+            )
+        if "allow_escalation" in layer_mp and bool(layer_mp.get("allow_escalation")):
+            conflicts.append(
+                f"{source_label} attempts to enable allow_escalation, conflicting with global human model lock ('{g_model or ''}')."
+            )
+        if "mode" in layer_mp and str(layer_mp.get("mode") or "").strip().lower() != g_mode:
+            conflicts.append(
+                f"{source_label} sets model_policy.mode='{layer_mp.get('mode')}', conflicting with global human model lock (mode='{g_mode}')."
+            )
+        if "default_model" in layer_mp:
+            l_model = str(layer_mp.get("default_model") or "").strip() or None
+            if l_model and l_model != g_model:
+                conflicts.append(
+                    f"{source_label} sets model_policy.default_model='{l_model}', conflicting with global human model lock ('{g_model or ''}')."
+                )
+
+    if bool(global_mp.get("effort_locked", False)):
+        g_effort = str(global_mp.get("reasoning_effort") or "").strip().lower() or None
+        if "effort_locked" in layer_mp and not bool(layer_mp.get("effort_locked")):
+            conflicts.append(
+                f"{source_label} attempts to unlock model_policy.effort_locked, conflicting with global human effort lock ('{g_effort or ''}')."
+            )
+        if "reasoning_effort" in layer_mp:
+            l_effort = str(layer_mp.get("reasoning_effort") or "").strip().lower() or None
+            if l_effort and l_effort != g_effort:
+                conflicts.append(
+                    f"{source_label} sets model_policy.reasoning_effort='{l_effort}', conflicting with global human effort lock ('{g_effort or ''}')."
+                )
+
+    return conflicts
+
+
 def load_config(repo_path: Path | None = None, home_dir: Path | None = None) -> dict[str, Any]:
     """Load merged global + repository configuration.
 
@@ -244,10 +300,14 @@ def load_config(repo_path: Path | None = None, home_dir: Path | None = None) -> 
       4. ~/.codex-dev/config.json -> repo_overrides[<resolved_repo_path>] (non-intrusive local per-repo overrides)
       5. <repo>/.codex-dev.local.json (machine-local repository overrides)
       6. CODEX_DEV_CODEX_BIN environment variable
+      Global human hard locks (`locked: true` / `effort_locked: true` in ~/.codex-dev/config.json)
+      are never silently overwritten by repository-level configs; conflicts are preserved in `_model_policy_conflicts`.
     """
     home = home_dir or get_codex_dev_home()
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     global_repo_overrides: Any = None
+    global_mp: dict[str, Any] = {}
+    hard_lock_conflicts: list[str] = []
 
     global_path = home / "config.json"
     if global_path.is_file():
@@ -255,6 +315,8 @@ def load_config(repo_path: Path | None = None, home_dir: Path | None = None) -> 
             global_data = json.loads(global_path.read_text(encoding="utf-8"))
             if isinstance(global_data, dict):
                 global_repo_overrides = global_data.get("repo_overrides")
+                if isinstance(global_data.get("model_policy"), dict):
+                    global_mp = copy.deepcopy(global_data["model_policy"])
                 cfg = _deep_merge(cfg, global_data)
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"Invalid global config at {global_path}: {exc}") from exc
@@ -266,6 +328,7 @@ def load_config(repo_path: Path | None = None, home_dir: Path | None = None) -> 
             try:
                 repo_data = json.loads(repo_cfg_path.read_text(encoding="utf-8"))
                 if isinstance(repo_data, dict):
+                    hard_lock_conflicts.extend(_check_repo_hard_lock_conflicts(global_mp, repo_data, ".codex-dev.json"))
                     cfg = _deep_merge(cfg, repo_data)
             except (OSError, json.JSONDecodeError) as exc:
                 raise ValueError(f"Invalid repository config at {repo_cfg_path}: {exc}") from exc
@@ -273,6 +336,7 @@ def load_config(repo_path: Path | None = None, home_dir: Path | None = None) -> 
         repo_override = _resolve_repo_override(global_repo_overrides, repo_root)
         if repo_override:
             override_clean = {k: v for k, v in repo_override.items() if k != "repo_overrides"}
+            hard_lock_conflicts.extend(_check_repo_hard_lock_conflicts(global_mp, override_clean, "repo_overrides"))
             cfg = _deep_merge(cfg, override_clean)
 
         repo_local_cfg_path = repo_root / ".codex-dev.local.json"
@@ -280,9 +344,27 @@ def load_config(repo_path: Path | None = None, home_dir: Path | None = None) -> 
             try:
                 local_data = json.loads(repo_local_cfg_path.read_text(encoding="utf-8"))
                 if isinstance(local_data, dict):
+                    hard_lock_conflicts.extend(
+                        _check_repo_hard_lock_conflicts(global_mp, local_data, ".codex-dev.local.json")
+                    )
                     cfg = _deep_merge(cfg, local_data)
             except (OSError, json.JSONDecodeError) as exc:
                 raise ValueError(f"Invalid local repository config at {repo_local_cfg_path}: {exc}") from exc
+
+    # Re-enforce global human hard locks so repository layers never silently weaken or replace them
+    if bool(global_mp.get("locked", False)):
+        cfg["model_policy"]["locked"] = True
+        cfg["model_policy"]["allow_escalation"] = False
+        if global_mp.get("mode"):
+            cfg["model_policy"]["mode"] = global_mp["mode"]
+        if global_mp.get("default_model"):
+            cfg["model_policy"]["default_model"] = global_mp["default_model"]
+    if bool(global_mp.get("effort_locked", False)):
+        cfg["model_policy"]["effort_locked"] = True
+        if global_mp.get("reasoning_effort"):
+            cfg["model_policy"]["reasoning_effort"] = global_mp["reasoning_effort"]
+    if hard_lock_conflicts:
+        cfg["_model_policy_conflicts"] = hard_lock_conflicts
 
     # Environment override for codex binary (used by mock testing and custom installs)
     env_bin = os.environ.get("CODEX_DEV_CODEX_BIN")

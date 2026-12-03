@@ -133,6 +133,11 @@ def _default_app_server_models() -> list[dict]:
 
 def _run_mock_app_server() -> int:
     scenario = os.environ.get("MOCK_CODEX_APP_SERVER_SCENARIO", "ok")
+    count_file = os.environ.get("MOCK_CODEX_APP_SERVER_COUNT_FILE")
+    if count_file:
+        cp = Path(count_file)
+        cur = int(cp.read_text(encoding="utf-8").strip()) if cp.is_file() else 0
+        cp.write_text(str(cur + 1), encoding="utf-8")
     rec_file = os.environ.get("MOCK_CODEX_APP_SERVER_RECORD_FILE")
     if rec_file:
         codex_home = os.environ.get("CODEX_HOME", "")
@@ -153,6 +158,12 @@ def _run_mock_app_server() -> int:
     models_env = os.environ.get("MOCK_CODEX_MODELS_JSON")
     models = json.loads(models_env) if models_env else _default_app_server_models()
 
+    if scenario == "heavy_stderr_and_multibyte_split":
+        # Flood >128KB to stderr (exceeds OS 64KB pipe buffer if unread) before and during handshake
+        noise = ("stderr diagnostic line " + ("x" * 100) + "\n").encode("utf-8")
+        for _ in range(1200):
+            os.write(2, noise)
+
     for raw in sys.stdin:
         line = raw.strip()
         if not line:
@@ -168,6 +179,28 @@ def _run_mock_app_server() -> int:
         elif method == "model/list":
             if scenario == "rpc_error":
                 emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "upstream unavailable"}})
+            elif scenario == "heavy_stderr_and_multibyte_split":
+                mb_models = [
+                    {
+                        "id": "gpt-6-cn",
+                        "displayName": "中文模型名称 🚀",
+                        "hidden": False,
+                        "isDefault": True,
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "medium"},
+                        ],
+                    }
+                ]
+                payload = (json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"data": mb_models, "nextCursor": None}}, ensure_ascii=False) + "\n").encode("utf-8")
+                # Split deliberately inside the 3-byte UTF-8 sequence of '中' (0xE4 0xB8 0xAD)
+                marker = "中文".encode("utf-8")
+                pos = payload.find(marker)
+                split_at = pos + 1 if pos > 0 else len(payload) // 2
+                os.write(1, payload[:split_at])
+                time.sleep(0.05)
+                os.write(1, payload[split_at:])
             elif scenario == "paginated":
                 cursor = params.get("cursor")
                 if not cursor:

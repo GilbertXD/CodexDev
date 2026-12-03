@@ -60,13 +60,13 @@ from .models import (
     EXECUTION_MODE_REVIEW_REPAIR,
     EXECUTION_MODE_VERIFY_REPAIR,
     InvalidModelError,
+    build_model_config_snapshot,
     get_authorized_models,
     make_model_history_entry,
     promote_policy_for_plan_scope,
     resolve_task_model_policy,
     select_execution_plan,
     select_model_for_round,
-    summarize_model_policy_state,
     validate_global_model_policy_update,
 )
 from .result_schema import cross_check_builder_result_with_diff
@@ -494,14 +494,16 @@ class Orchestrator:
         )
         models = list(catalog.get("models") or [])
         policy = cfg.get("model_policy") or {}
-        summary = summarize_model_policy_state(cfg, catalog)
+        model_config = build_model_config_snapshot(cfg, catalog)
         return {
             "config_home": str(self.home_dir),
-            "catalog_source": catalog.get("source", "none"),
-            "catalog_status": catalog.get("status", "empty"),
-            "catalog_fetched_at": catalog.get("fetched_at"),
-            "catalog_stale": bool(catalog.get("stale_catalog", False)),
-            "catalog_last_error": catalog.get("last_error"),
+            "catalog_source": model_config["catalog_source"],
+            "catalog_status": model_config["catalog_status"],
+            "catalog_source_updated_at": model_config["source_updated_at"],
+            "catalog_fetched_at": model_config["fetched_at"],
+            "catalog_attempted_at": model_config["attempted_at"],
+            "catalog_stale": model_config["stale_catalog"],
+            "catalog_last_error": model_config["last_error"],
             "models": models,
             "authorized_models": get_authorized_models(cfg, catalog_models=models),
             "default_model": policy.get("default_model"),
@@ -515,8 +517,9 @@ class Orchestrator:
             "effort_by_complexity": policy.get("effort_by_complexity") or {},
             "effort_escalation_order": policy.get("effort_escalation_order") or list(ALLOWED_EFFORTS),
             "max_auto_effort": policy.get("max_auto_effort", "xhigh"),
-            "auto_preview": summary["auto_preview"],
-            "health": summary["health"],
+            "auto_preview": model_config["auto_preview"],
+            "health": model_config["health"],
+            "model_config": model_config,
             "allowed_efforts": list(ALLOWED_EFFORTS),
             "disallowed_efforts": sorted(DISALLOWED_EFFORTS),
             "reviewer": cfg.get("reviewer") or {},

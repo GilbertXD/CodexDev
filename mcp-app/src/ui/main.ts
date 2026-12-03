@@ -72,14 +72,17 @@ interface DiscoveredModelItem {
   id: string;
   display_name: string;
   is_default?: boolean;
-  default_reasoning_effort: string;
-  supported_efforts: string[];
+  default_reasoning_effort: string | null;
+  supported_efforts: string[] | null;
+  efforts_known?: boolean;
 }
 
 interface ModelConfigSnapshot {
   catalog_source: string;
   catalog_status: string;
+  source_updated_at?: string | null;
   fetched_at: string | null;
+  attempted_at?: string | null;
   stale_catalog: boolean;
   last_error: string | null;
   models: DiscoveredModelItem[];
@@ -90,10 +93,12 @@ interface ModelConfigSnapshot {
     reasoning_effort: string;
     effort_locked: boolean;
   };
-  auto_preview: Record<"low" | "medium" | "high", { model: string | null; effort: string }>;
+  auto_preview: Record<"low" | "medium" | "high", { model: string | null; effort: string | null; efforts_known?: boolean }>;
   warnings: string[];
   locked_model_missing: boolean;
 }
+
+const ALLOWED_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 
 interface MonitorSnapshot {
   source_home?: string;
@@ -299,25 +304,41 @@ function renderModelConfigPanel(
   const selectedItem = getSelectedModelItem(mc);
   const effectiveModelId = pol.default_model || selectedItem?.id || "";
   const modelInCatalog = Boolean(effectiveModelId && mc.models.some((m) => m.id === effectiveModelId));
-  const supportedEfforts =
-    modelInCatalog && selectedItem && selectedItem.supported_efforts.length > 0
-      ? selectedItem.supported_efforts
-      : ["low", "medium", "high", "xhigh"];
-  const effectiveEffort = supportedEfforts.includes(pol.reasoning_effort)
-    ? pol.reasoning_effort
-    : selectedItem?.default_reasoning_effort && supportedEfforts.includes(selectedItem.default_reasoning_effort)
-      ? selectedItem.default_reasoning_effort
-      : supportedEfforts[0] || "medium";
+  // Three-state capability handling: known supported vs known none-allowed vs unknown (never fabricate verified support)
+  const effortsKnown = Boolean(
+    modelInCatalog &&
+      selectedItem &&
+      selectedItem.efforts_known !== false &&
+      Array.isArray(selectedItem.supported_efforts),
+  );
+  const knownSupportedEfforts: string[] = effortsKnown ? (selectedItem!.supported_efforts as string[]) : [];
+  const effortOptionsSource: readonly string[] = effortsKnown ? knownSupportedEfforts : ALLOWED_EFFORTS;
+  const noAllowedEfforts = effortsKnown && knownSupportedEfforts.length === 0;
+  const effectiveEffort = noAllowedEfforts
+    ? ""
+    : effortOptionsSource.includes(pol.reasoning_effort)
+      ? pol.reasoning_effort
+      : selectedItem?.default_reasoning_effort && effortOptionsSource.includes(selectedItem.default_reasoning_effort)
+        ? selectedItem.default_reasoning_effort
+        : effortOptionsSource[0] || "medium";
 
   const srcBadge = mcBusy
     ? "SYNCING"
     : mc.catalog_status === "error" || mc.catalog_status === "stale_error"
       ? "DISCOVERY ERR"
       : mc.catalog_source === "app_server"
-        ? `${mc.models.length} LIVE`
+        ? mc.stale_catalog
+          ? `${mc.models.length} STALE`
+          : `${mc.models.length} LIVE`
         : mc.catalog_source === "local_cache"
           ? `${mc.models.length} CACHE`
           : "NO CATALOG";
+
+  const badgeTitleParts: string[] = [];
+  const sourceTs = mc.source_updated_at || mc.fetched_at;
+  if (sourceTs) badgeTitleParts.push(`Source updated: ${sourceTs}`);
+  if (mc.attempted_at) badgeTitleParts.push(`Last checked: ${mc.attempted_at}`);
+  const badgeTitle = badgeTitleParts.length > 0 ? badgeTitleParts.join(" · ") : "Not yet refreshed";
 
   const activeTaskLine = activeTaskPolicy
     ? (() => {
@@ -341,11 +362,14 @@ function renderModelConfigPanel(
         .map((tier) => {
           const item = mc.auto_preview[tier];
           const label = tier === "medium" ? "MED" : tier.toUpperCase();
+          const effText = item.effort ? item.effort.toUpperCase() : "—";
+          const unknownMark = item.model && item.efforts_known === false ? " ?" : "";
+          const effTitle = item.model && item.efforts_known === false ? "Effort capability not advertised by model catalog" : "";
           return `
             <div class="mc-tier">
               <span class="mc-tier-label">${label}</span>
               <span class="mc-tier-model mono" title="${esc(item.model || "—")}">${esc(item.model || "—")}</span>
-              <span class="mc-tier-effort mono">${esc((item.effort || tier).toUpperCase())}</span>
+              <span class="mc-tier-effort mono"${effTitle ? ` title="${esc(effTitle)}"` : ""}>${esc(effText)}${unknownMark}</span>
             </div>
           `;
         })
@@ -370,14 +394,26 @@ function renderModelConfigPanel(
     modelOptions.push(`<option value="" disabled selected>No models discovered — click Refresh</option>`);
   }
 
-  const effortOptions = supportedEfforts.map(
-    (e) => `<option value="${esc(e)}"${e === effectiveEffort ? " selected" : ""}>${esc(e.toUpperCase())}</option>`,
-  );
-  if (pol.reasoning_effort && !supportedEfforts.includes(pol.reasoning_effort)) {
-    effortOptions.unshift(
-      `<option value="${esc(pol.reasoning_effort)}" selected>[UNSUPPORTED] ${esc(pol.reasoning_effort.toUpperCase())}</option>`,
-    );
+  const effortOptions: string[] = [];
+  if (noAllowedEfforts) {
+    effortOptions.push(`<option value="" disabled selected>[NONE ALLOWED]</option>`);
+  } else {
+    for (const e of effortOptionsSource) {
+      effortOptions.push(`<option value="${esc(e)}"${e === effectiveEffort ? " selected" : ""}>${esc(e.toUpperCase())}</option>`);
+    }
+    if (effortsKnown && pol.reasoning_effort && !effortOptionsSource.includes(pol.reasoning_effort)) {
+      effortOptions.unshift(
+        `<option value="${esc(pol.reasoning_effort)}" selected>[UNSUPPORTED] ${esc(pol.reasoning_effort.toUpperCase())}</option>`,
+      );
+    }
   }
+  const effortLabel = !modelInCatalog
+    ? "Effort"
+    : noAllowedEfforts
+      ? "Effort (none)"
+      : effortsKnown
+        ? "Effort"
+        : "Effort (unverified)";
 
   const manualBody = `
     <div class="mc-controls">
@@ -388,8 +424,8 @@ function renderModelConfigPanel(
         </select>
       </label>
       <label class="mc-field mc-field-effort">
-        <span class="mc-field-label">Effort</span>
-        <select id="mc-effort-select" class="mc-select" ${mcBusy || !effectiveModelId ? "disabled" : ""}>
+        <span class="mc-field-label">${esc(effortLabel)}</span>
+        <select id="mc-effort-select" class="mc-select" ${mcBusy || !effectiveModelId || noAllowedEfforts ? "disabled" : ""}>
           ${effortOptions.join("")}
         </select>
       </label>
@@ -414,7 +450,7 @@ function renderModelConfigPanel(
     <div class="mc-head">
       <div class="mc-title-group">
         <span class="section-title">Builder Model</span>
-        <span class="mc-badge mono${mc.catalog_status === "error" || mc.catalog_status === "stale_error" ? " is-warn" : ""}" title="${esc(mc.fetched_at ? `Updated ${mc.fetched_at}` : "Not yet refreshed")}">${esc(srcBadge)}</span>
+        <span class="mc-badge mono${mc.catalog_status === "error" || mc.catalog_status === "stale_error" || mc.stale_catalog ? " is-warn" : ""}" title="${esc(badgeTitle)}">${esc(srcBadge)}</span>
       </div>
       <div class="mc-actions">
         <div class="mc-mode-group" role="group" aria-label="Builder model mode">
@@ -534,9 +570,15 @@ modelConfigEl.addEventListener("click", (ev) => {
         renderModelConfigPanel(mc, (currentSnapshot.state?.model_policy as Record<string, unknown> | undefined) || null, true);
         return;
       }
-      const nextEffort = picked.supported_efforts.includes(mc.policy.reasoning_effort)
+      const pickedEfforts =
+        picked.efforts_known !== false && Array.isArray(picked.supported_efforts)
+          ? picked.supported_efforts
+          : [...ALLOWED_EFFORTS];
+      const nextEffort = pickedEfforts.includes(mc.policy.reasoning_effort)
         ? mc.policy.reasoning_effort
-        : picked.default_reasoning_effort || picked.supported_efforts[0] || "medium";
+        : picked.default_reasoning_effort && pickedEfforts.includes(picked.default_reasoning_effort)
+          ? picked.default_reasoning_effort
+          : pickedEfforts[0] || "medium";
       void persistModelPolicy({
         mode: "manual",
         default_model: picked.id,
@@ -560,11 +602,16 @@ modelConfigEl.addEventListener("change", (ev) => {
   if (!chosenModel) return;
 
   const modelItem = mc.models.find((m) => m.id === chosenModel);
+  const itemEfforts =
+    modelItem && modelItem.efforts_known !== false && Array.isArray(modelItem.supported_efforts)
+      ? modelItem.supported_efforts
+      : [...ALLOWED_EFFORTS];
   let chosenEffort = effortSel?.value || mc.policy.reasoning_effort || "medium";
-  if (target.id === "mc-model-select" && modelItem && !modelItem.supported_efforts.includes(chosenEffort)) {
-    chosenEffort = modelItem.supported_efforts.includes(modelItem.default_reasoning_effort)
-      ? modelItem.default_reasoning_effort
-      : modelItem.supported_efforts[0] || "medium";
+  if (target.id === "mc-model-select" && modelItem && itemEfforts.length > 0 && !itemEfforts.includes(chosenEffort)) {
+    chosenEffort =
+      modelItem.default_reasoning_effort && itemEfforts.includes(modelItem.default_reasoning_effort)
+        ? modelItem.default_reasoning_effort
+        : itemEfforts[0] || "medium";
   }
 
   void persistModelPolicy({

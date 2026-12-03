@@ -165,6 +165,7 @@ class TestCodexDevOrchestrator(unittest.TestCase):
         os.environ.pop("MOCK_CODEX_RECORD_FILE", None)
         os.environ.pop("MOCK_CODEX_APP_SERVER_SCENARIO", None)
         os.environ.pop("MOCK_CODEX_APP_SERVER_RECORD_FILE", None)
+        os.environ.pop("MOCK_CODEX_APP_SERVER_COUNT_FILE", None)
         os.environ.pop("MOCK_CODEX_MODELS_JSON", None)
         self._tmp.cleanup()
 
@@ -3177,6 +3178,224 @@ Add standalone documents with migration, API, and integration tests.
         t_auto = self.orch.init_task(name="Default Auto task", repo_path=repo, complexity="low")
         self.assertEqual(t_auto["state"]["model_policy"]["mode"], "auto")
         self.assertFalse(t_auto["state"]["model_policy"]["locked"])
+
+    def test_48_model_management_hardening_locks_capabilities_cache_and_ipc(self) -> None:
+        from codex_dev.models import select_execution_plan, select_model_for_round
+
+        repo = _create_python_repo(self.tmp_path / "hardening_repo")
+
+        # 1) Unified Auto routing: auto_preview MUST match actual init_task across low/medium/high
+        #    including when complexity_routing is empty, default_model is set, and max_auto_effort caps high
+        self.orch.list_models(refresh=True)
+        cfg_path = self.home_dir / "config.json"
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cfg_data["model_policy"]["complexity_routing"] = {"low": None, "medium": None, "high": None}
+        cfg_data["model_policy"]["default_model"] = "gpt-6-luna"
+        cfg_data["model_policy"]["max_auto_effort"] = "medium"
+        atomic_write_json(cfg_path, cfg_data)
+
+        listed = self.orch.list_models(allow_auto_refresh=False)
+        preview = listed["model_config"]["auto_preview"]
+        self.assertEqual(preview["high"]["effort"], "medium")  # capped by max_auto_effort
+        for tier in ("low", "medium", "high"):
+            t = self.orch.init_task(name=f"Auto parity {tier}", repo_path=repo, complexity=tier)
+            mp = t["state"]["model_policy"]
+            self.assertEqual(mp["current_model"], preview[tier]["model"], f"model mismatch on tier={tier}")
+            self.assertEqual(mp["current_reasoning_effort"], preview[tier]["effort"], f"effort mismatch on tier={tier}")
+
+        # 2) 3D independent dimensions: Manual + unlocked (locked=False, effort_locked=False) MUST NOT be re-locked
+        self.orch.update_model_policy(
+            mode="manual",
+            default_model="gpt-6-luna",
+            locked=False,
+            reasoning_effort="low",
+            effort_locked=False,
+        )
+        t_unlocked = self.orch.init_task(name="Manual unlocked", repo_path=repo, complexity="low")
+        mp_u = t_unlocked["state"]["model_policy"]
+        self.assertEqual(mp_u["mode"], "manual")
+        self.assertFalse(mp_u["locked"])
+        self.assertTrue(mp_u["allow_escalation"])
+        self.assertFalse(mp_u["effort_locked"])
+        # Because Model Lock and Effort Lock are independent of Auto/Manual, repair rounds CAN escalate!
+        cfg_loaded = load_config(repo_path=repo, home_dir=self.home_dir)
+        catalog_models = listed["models"]
+        plan_r2 = select_execution_plan(
+            mp_u,
+            cfg_loaded,
+            execution_mode="verify_repair",
+            verify_repair_streak=2,
+            max_verify_resume_rounds=2,
+            active_session={"thread_id": "thr-1", "model": "gpt-6-luna"},
+            cached_models=catalog_models,
+        )
+        self.assertEqual(plan_r2.selection.reasoning_effort, "medium")  # effort escalated in unlocked Manual mode
+        plan_r3 = select_execution_plan(
+            mp_u,
+            cfg_loaded,
+            execution_mode="verify_repair",
+            verify_repair_streak=3,
+            max_verify_resume_rounds=2,
+            active_session={"thread_id": "thr-1", "model": "gpt-6-luna"},
+            cached_models=catalog_models,
+        )
+        self.assertEqual(plan_r3.selection.model, "gpt-6.2-sol")  # model escalated in unlocked Manual mode
+
+        # 3) Locked effort is NEVER auto-adjusted/clamped during execution (even when > max_auto_effort="medium")
+        self.orch.update_model_policy(mode="auto", locked=False, effort_locked=False)
+        t_elock = self.orch.init_task(
+            name="Locked high effort over max_auto_effort",
+            repo_path=repo,
+            model="gpt-6-luna",
+            lock_model=False,  # user explicitly allowed model escalation
+            reasoning_effort="high",
+            lock_effort=True,  # but locked effort=high (> max_auto_effort="medium")
+        )
+        mp_el = t_elock["state"]["model_policy"]
+        self.assertEqual(mp_el["mode"], "manual")
+        self.assertFalse(mp_el["locked"])
+        self.assertTrue(mp_el["effort_locked"])
+        self.assertEqual(mp_el["current_reasoning_effort"], "high")
+        cfg_loaded = load_config(repo_path=repo, home_dir=self.home_dir)
+        plan_build = select_execution_plan(mp_el, cfg_loaded, execution_mode="build", cached_models=catalog_models)
+        self.assertEqual(plan_build.selection.reasoning_effort, "high")  # NOT clamped down to max_auto_effort="medium"!
+        sel_round = select_model_for_round(mp_el, cfg_loaded, repair_round=0, cached_models=catalog_models)
+        self.assertEqual(sel_round.reasoning_effort, "high")
+        # Explicit override to a model that does NOT support locked effort 'high' (gpt-6-astra only supports low/medium) fails strictly
+        with self.assertRaises(InvalidModelError):
+            select_execution_plan(
+                mp_el,
+                cfg_loaded,
+                execution_mode="review_repair",
+                override_model="gpt-6-astra",
+                cached_models=catalog_models,
+            )
+
+        # 4) Global human hard lock vs repo .codex-dev.json conflict -> Option A strict block (no silent override)
+        self.orch.update_model_policy(
+            mode="manual",
+            default_model="gpt-6.2-sol",
+            locked=True,
+            reasoning_effort="high",
+            effort_locked=True,
+        )
+        repo_cfg_file = repo / ".codex-dev.json"
+        repo_cfg_file.write_text(
+            json.dumps({"model_policy": {"mode": "auto", "locked": False, "default_model": "gpt-6-luna", "effort_locked": False}}),
+            encoding="utf-8",
+        )
+        try:
+            merged_cfg = load_config(repo_path=repo, home_dir=self.home_dir)
+            self.assertTrue(merged_cfg["model_policy"]["locked"])
+            self.assertEqual(merged_cfg["model_policy"]["default_model"], "gpt-6.2-sol")
+            self.assertTrue(merged_cfg["model_policy"]["effort_locked"])
+            self.assertTrue(len(merged_cfg.get("_model_policy_conflicts") or []) >= 2)
+            repo_models = self.orch.list_models(repo_path=repo, allow_auto_refresh=False)
+            self.assertFalse(repo_models["health"]["healthy"])
+            self.assertTrue(bool(repo_models["health"]["conflicts"]))
+            with self.assertRaises(InvalidModelError):
+                self.orch.init_task(name="Repo conflict blocked", repo_path=repo)
+        finally:
+            repo_cfg_file.unlink()
+        self.orch.update_model_policy(mode="auto", locked=False, effort_locked=False)
+
+        # 5) 3-state model effort capabilities: known supported vs known none-allowed vs unknown
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "ok"
+        os.environ["MOCK_CODEX_MODELS_JSON"] = json.dumps(
+            [
+                {
+                    "id": "gpt-6-unknown-eff",
+                    "displayName": "Unknown Effort Model",
+                    "isDefault": True,
+                },
+                {
+                    "id": "gpt-6-only-max",
+                    "displayName": "Only Disallowed Effort Model",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "max"}, {"reasoningEffort": "ultra"}],
+                },
+            ]
+        )
+        cap_out = self.orch.list_models(refresh=True)
+        by_id = {m["id"]: m for m in cap_out["models"]}
+        self.assertFalse(by_id["gpt-6-unknown-eff"]["efforts_known"])
+        self.assertIsNone(by_id["gpt-6-unknown-eff"]["supported_efforts"])
+        self.assertTrue(by_id["gpt-6-only-max"]["efforts_known"])
+        self.assertEqual(by_id["gpt-6-only-max"]["supported_efforts"], [])
+
+        # Selecting model with known empty supported_efforts fails loudly
+        with self.assertRaises(InvalidModelError):
+            self.orch.update_model_policy(mode="manual", default_model="gpt-6-only-max", reasoning_effort="medium")
+        # Selecting model with unknown capability succeeds for allowed efforts (with warning) and still bans max/ultra
+        self.orch.update_model_policy(mode="manual", default_model="gpt-6-unknown-eff", locked=True, reasoning_effort="high")
+        unk_state = self.orch.list_models(allow_auto_refresh=False)
+        self.assertTrue(unk_state["health"]["effort_capability_unknown"])
+        with self.assertRaises(InvalidModelError):
+            self.orch.update_model_policy(mode="manual", default_model="gpt-6-unknown-eff", reasoning_effort="max")
+        self.orch.update_model_policy(mode="auto", locked=False, effort_locked=False)
+
+        # 6) Catalog cache: real source_updated_at vs attempted_at, stale_error stays stale, and failure backoff prevents app-server storms
+        os.environ.pop("MOCK_CODEX_MODELS_JSON", None)
+        count_file = self.tmp_path / "app_server_launches.txt"
+        os.environ["MOCK_CODEX_APP_SERVER_COUNT_FILE"] = str(count_file)
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "ok"
+        ok_cat = self.orch.list_models(refresh=True)
+        self.assertEqual(ok_cat["catalog_status"], "ok")
+        self.assertFalse(ok_cat["catalog_stale"])
+        ok_source_ts = ok_cat["catalog_source_updated_at"]
+        self.assertEqual(int(count_file.read_text(encoding="utf-8")), 1)
+
+        # Now app-server fails while an OLDER local models_cache.json exists -> must keep fresher app_server catalog as stale_error!
+        fake_codex = self.tmp_path / "old_local_codex"
+        fake_codex.mkdir()
+        old_ts = "2020-01-01T00:00:00+00:00"
+        (fake_codex / "models_cache.json").write_text(
+            json.dumps(
+                {
+                    "fetched_at": old_ts,
+                    "models": [{"slug": "gpt-old-cached", "display_name": "Old Cached", "visibility": "list"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "rpc_error"
+        orig_ch = os.environ.get("CODEX_HOME")
+        try:
+            os.environ["CODEX_HOME"] = str(fake_codex)
+            stale_cat = self.orch.list_models(refresh=True)
+            self.assertEqual(stale_cat["catalog_status"], "stale_error")
+            self.assertTrue(stale_cat["catalog_stale"])  # stale_error MUST be marked stale even when timestamp is recent!
+            self.assertEqual(stale_cat["catalog_source"], "app_server")
+            self.assertEqual(stale_cat["catalog_source_updated_at"], ok_source_ts)
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 2)
+
+            # Automatic discovery within backoff window MUST NOT relaunch app-server!
+            cached_again = self.orch.list_models(allow_auto_refresh=True)
+            self.assertEqual(cached_again["catalog_status"], "stale_error")
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 2)
+
+            # Delete catalog file so fallback goes to old local models_cache.json -> source_updated_at MUST remain old_ts (not utc_now)!
+            (self.home_dir / "model_catalog.json").unlink()
+            fb_cat = self.orch.list_models(refresh=True)
+            self.assertEqual(fb_cat["catalog_source"], "local_cache")
+            self.assertEqual(fb_cat["catalog_status"], "fallback")
+            self.assertEqual(fb_cat["catalog_source_updated_at"], old_ts)
+            self.assertNotEqual(fb_cat["catalog_attempted_at"], old_ts)
+            self.assertTrue(fb_cat["catalog_stale"])
+            self.assertEqual(int(count_file.read_text(encoding="utf-8")), 3)
+        finally:
+            if orig_ch is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = orig_ch
+
+        # 7) App Server IPC: >128KB stderr flood (no pipe deadlock) + multi-byte UTF-8 split mid-character across chunks
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "heavy_stderr_and_multibyte_split"
+        ipc_cat = self.orch.list_models(refresh=True)
+        self.assertEqual(ipc_cat["catalog_status"], "ok")
+        self.assertEqual(len(ipc_cat["models"]), 1)
+        self.assertEqual(ipc_cat["models"][0]["id"], "gpt-6-cn")
+        self.assertEqual(ipc_cat["models"][0]["display_name"], "中文模型名称 🚀")
+        self.assertNotIn("\ufffd", ipc_cat["models"][0]["display_name"])
 
 
 if __name__ == "__main__":

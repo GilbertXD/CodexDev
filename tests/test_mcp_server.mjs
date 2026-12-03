@@ -10,7 +10,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,22 @@ const taskId = "cd-20261122-mcp01";
 const taskDir = join(tempHome, "tasks", taskId);
 mkdirSync(taskDir, { recursive: true });
 
+// Counting wrapper around Python CLI to verify mtime caching (zero Python spawns during unchanged UI polling)
+const cliCountFile = join(tempHome, "cli_calls.log");
+const cliWrapper = join(tempHome, "counted_cli.sh");
+writeFileSync(
+  cliWrapper,
+  `#!/bin/sh\necho "$*" >> "${cliCountFile}"\nexec python3 -m codex_dev.cli "$@"\n`,
+);
+chmodSync(cliWrapper, 0o755);
+const readCliCalls = () => {
+  try {
+    return readFileSync(cliCountFile, "utf-8").trim().split("\n").filter(Boolean);
+  } catch {
+    return [];
+  }
+};
+
 writeFileSync(
   join(tempHome, "config.json"),
   JSON.stringify({
@@ -39,6 +55,7 @@ writeFileSync(
       default_model: "gpt-6-luna",
       reasoning_effort: "medium",
       effort_locked: false,
+      max_auto_effort: "low",
     },
   }),
 );
@@ -123,7 +140,7 @@ const child = spawn(process.execPath, [serverPath], {
   env: {
     ...process.env,
     CODEX_DEV_HOME: tempHome,
-    CODEX_DEV_CLI_BIN: "python3 -m codex_dev.cli",
+    CODEX_DEV_CLI_BIN: cliWrapper,
     CODEX_DEV_DISABLE_AUTO_DISCOVERY: "1",
     PYTHONPATH: join(repoRoot, "src"),
   },
@@ -214,15 +231,19 @@ try {
   assert.ok(content?.text?.includes("CODEX DEV"), "Monitor HTML missing expected markup");
   assert.ok(content?.text?.includes("model-config-panel"), "Monitor HTML missing Builder model config panel");
 
-  // 4. Verify open_monitor({}) opens Initial Page by default (even when tasks exist)
+  // 4. Verify open_monitor({}) opens Initial Page by default and consumes Python's single-source-of-truth auto_preview
   const homeCall = await rpc(4, "tools/call", { name: "open_monitor", arguments: {} });
   const homeSc = homeCall.result?.structuredContent;
   assert.equal(homeSc?.selected_task_id, null, "open_monitor without task_id must default to Initial Page");
   assert.equal(homeSc?.state, null);
   assert.equal(homeSc?.tasks?.length, 1);
   assert.equal(homeSc?.model_config?.policy?.mode, "auto");
+  // Proves Python (not TS) computed auto_preview respecting max_auto_effort="low"
+  assert.equal(homeSc?.model_config?.auto_preview?.high?.effort, "low");
+  const callsAfterOpen = readCliCalls().length;
+  assert.equal(callsAfterOpen, 1, `Expected exactly 1 initial Python CLI call, got ${callsAfterOpen}`);
 
-  // 5. Verify open_monitor({ task_id }) opens the requested task cleanly
+  // 5. Verify open_monitor({ task_id }) and repeated get_monitor_snapshot polls hit mtime cache with ZERO extra Python spawns
   const openCall = await rpc(5, "tools/call", { name: "open_monitor", arguments: { task_id: taskId } });
   const sc = openCall.result?.structuredContent;
   assert.equal(sc?.selected_task_id, taskId);
@@ -236,15 +257,21 @@ try {
 
   const pollCall = await rpc(6, "tools/call", { name: "get_monitor_snapshot", arguments: { task_id: taskId } });
   assert.equal(pollCall.result?.structuredContent?.events?.length, 1);
+  assert.equal(readCliCalls().length, callsAfterOpen, "Polling unchanged config/catalog must NOT spawn Python CLI");
 
-  // 6. Verify refresh_model_catalog discovers models via isolated app-server
+  // 6. Verify refresh_model_catalog directly consumes Python's returned model_config (1 CLI call, zero follow-up spawn)
+  const callsBeforeRef = readCliCalls().length;
   const refCall = await rpc(7, "tools/call", { name: "refresh_model_catalog", arguments: {} });
   assert.ok(!refCall.result?.isError, `refresh_model_catalog failed: ${JSON.stringify(refCall.result)}`);
   const refMc = refCall.result?.structuredContent?.model_config;
   assert.equal(refMc?.catalog_source, "app_server");
+  assert.ok(refMc?.source_updated_at, "source_updated_at must be populated by Python");
+  assert.ok(refMc?.attempted_at, "attempted_at must be populated by Python");
   assert.ok(refMc?.models?.some((m) => m.id === "gpt-6.2-sol"));
+  assert.equal(readCliCalls().length, callsBeforeRef + 1, "refresh_model_catalog must directly use Python's returned model_config");
 
-  // 7. Verify update_builder_model_policy persists config without touching running task, and rejects invalid/privileged fields
+  // 7. Verify update_builder_model_policy directly consumes Python's returned model_config, persists config without touching running task, and rejects invalid/privileged fields
+  const callsBeforeUpd = readCliCalls().length;
   const updCall = await rpc(8, "tools/call", {
     name: "update_builder_model_policy",
     arguments: {
@@ -256,6 +283,7 @@ try {
     },
   });
   assert.ok(!updCall.result?.isError, `update_builder_model_policy failed: ${JSON.stringify(updCall.result)}`);
+  assert.equal(readCliCalls().length, callsBeforeUpd + 1, "update_builder_model_policy must directly use Python's returned model_config");
   const persistedCfg = JSON.parse(readFileSync(join(tempHome, "config.json"), "utf-8"));
   assert.equal(persistedCfg.model_policy.mode, "manual");
   assert.equal(persistedCfg.model_policy.default_model, "gpt-6.2-sol");

@@ -32,14 +32,27 @@ export interface DiscoveredModelItem {
   id: string;
   display_name: string;
   is_default?: boolean;
-  default_reasoning_effort: string;
-  supported_efforts: string[];
+  default_reasoning_effort: string | null;
+  supported_efforts: string[] | null;
+  efforts_known?: boolean;
+}
+
+export interface ModelConfigHealth {
+  healthy: boolean;
+  locked_model_missing: boolean;
+  locked_effort_unsupported: boolean;
+  effort_capability_unknown: boolean;
+  conflicts: string[];
+  stale_models: string[];
+  warnings: string[];
 }
 
 export interface ModelConfigSnapshot {
   catalog_source: string;
   catalog_status: string;
+  source_updated_at: string | null;
   fetched_at: string | null;
+  attempted_at: string | null;
   stale_catalog: boolean;
   last_error: string | null;
   models: DiscoveredModelItem[];
@@ -50,7 +63,8 @@ export interface ModelConfigSnapshot {
     reasoning_effort: string;
     effort_locked: boolean;
   };
-  auto_preview: Record<"low" | "medium" | "high", { model: string | null; effort: string }>;
+  auto_preview: Record<"low" | "medium" | "high", { model: string | null; effort: string | null; efforts_known?: boolean }>;
+  health?: ModelConfigHealth;
   warnings: string[];
   locked_model_missing: boolean;
 }
@@ -193,72 +207,53 @@ function isSafeTaskId(id: string): boolean {
   return Boolean(id) && !id.includes("/") && !id.includes("\\") && !id.includes("..");
 }
 
-export function readModelConfigSnapshot(homeOverride?: string): ModelConfigSnapshot {
+export function getModelConfigFilesStamp(homeOverride?: string): string {
   const home = homeOverride || getCodexDevHome();
-  const cat = safeReadJson<Record<string, unknown> | null>(join(home, "model_catalog.json"), null);
-  const cfg = safeReadJson<Record<string, unknown> | null>(join(home, "config.json"), null);
-  const rawPol = (cfg?.model_policy && typeof cfg.model_policy === "object" ? cfg.model_policy : {}) as Record<string, unknown>;
+  return `${Math.floor(safeMtime(join(home, "config.json")))}:${Math.floor(safeMtime(join(home, "model_catalog.json")))}`;
+}
 
-  const models: DiscoveredModelItem[] = Array.isArray(cat?.models)
-    ? (cat.models as Array<Record<string, unknown>>)
-        .filter((m) => m && typeof m === "object" && typeof (m.id || m.slug) === "string")
-        .map((m) => ({
-          id: String(m.id || m.slug),
-          display_name: String(m.display_name || m.id || m.slug),
-          is_default: Boolean(m.is_default),
-          default_reasoning_effort: String(m.default_reasoning_effort || "medium"),
-          supported_efforts: Array.isArray(m.supported_efforts) && m.supported_efforts.length > 0
-            ? (m.supported_efforts as string[])
-            : ["low", "medium", "high", "xhigh"],
-        }))
-    : [];
-
-  const fetchedAt = typeof cat?.fetched_at === "string" ? cat.fetched_at : null;
-  const ttlSec = Math.max(60, Number(cat?.ttl_sec ?? 21600) || 21600);
-  const staleCatalog = !fetchedAt || models.length === 0 || Number.isNaN(Date.parse(fetchedAt)) || Date.now() - Date.parse(fetchedAt) > ttlSec * 1000;
-
-  const mode: "auto" | "manual" = String(rawPol.mode || "auto").toLowerCase() === "manual" ? "manual" : "auto";
-  const defaultModel = typeof rawPol.default_model === "string" && rawPol.default_model.trim() ? rawPol.default_model.trim() : null;
-  const locked = Boolean(rawPol.locked);
-  const effortLocked = Boolean(rawPol.effort_locked);
-  const reasoningEffort = String(rawPol.reasoning_effort || "medium").toLowerCase();
-
-  const routing = (rawPol.complexity_routing && typeof rawPol.complexity_routing === "object" ? rawPol.complexity_routing : {}) as Record<string, unknown>;
-  const effMap = (rawPol.effort_by_complexity && typeof rawPol.effort_by_complexity === "object" ? rawPol.effort_by_complexity : {}) as Record<string, unknown>;
-  const fallbackDef = models.find((m) => m.is_default)?.id ?? defaultModel ?? models[0]?.id ?? null;
-  const fallbackHi = models.length > 1 && models[0].id === fallbackDef ? models[1].id : fallbackDef;
-  const ids = new Set(models.map((m) => m.id));
-  const pickTier = (t: "low" | "medium" | "high") => {
-    const r = typeof routing[t] === "string" && String(routing[t]).trim() ? String(routing[t]).trim() : null;
-    const model = r && (ids.size === 0 || ids.has(r)) ? r : t === "high" ? fallbackHi : fallbackDef;
-    const effort = typeof effMap[t] === "string" && String(effMap[t]).trim() ? String(effMap[t]).trim().toLowerCase() : t;
-    return { model, effort };
-  };
-
-  const catalogStatus = typeof cat?.status === "string" ? cat.status : models.length > 0 ? "ok" : "empty";
-  const lastError = typeof cat?.last_error === "string" && cat.last_error.trim() ? cat.last_error : null;
-  const lockedModelMissing = Boolean((locked || mode === "manual") && defaultModel && (ids.size === 0 || !ids.has(defaultModel)));
-  const warnings: string[] = [];
-  if (lastError && ["error", "stale_error", "fallback"].includes(catalogStatus)) warnings.push(lastError);
-  if (lockedModelMissing) {
-    warnings.push(`Locked/selected model '${defaultModel}' is unavailable in the discovered catalog (will not be silently replaced).`);
-  }
-
+export function emptyModelConfigSnapshot(errorMsg?: string | null): ModelConfigSnapshot {
+  const err = errorMsg && errorMsg.trim() ? errorMsg.trim() : null;
   return {
-    catalog_source: typeof cat?.source === "string" ? cat.source : "none",
-    catalog_status: catalogStatus,
-    fetched_at: fetchedAt,
-    stale_catalog: staleCatalog,
-    last_error: lastError,
-    models,
-    policy: { mode, default_model: defaultModel, locked, reasoning_effort: reasoningEffort, effort_locked: effortLocked },
-    auto_preview: { low: pickTier("low"), medium: pickTier("medium"), high: pickTier("high") },
-    warnings,
-    locked_model_missing: lockedModelMissing,
+    catalog_source: "none",
+    catalog_status: err ? "error" : "empty",
+    source_updated_at: null,
+    fetched_at: null,
+    attempted_at: null,
+    stale_catalog: true,
+    last_error: err,
+    models: [],
+    policy: {
+      mode: "auto",
+      default_model: null,
+      locked: false,
+      reasoning_effort: "medium",
+      effort_locked: false,
+    },
+    auto_preview: {
+      low: { model: null, effort: null, efforts_known: false },
+      medium: { model: null, effort: null, efforts_known: false },
+      high: { model: null, effort: null, efforts_known: false },
+    },
+    health: {
+      healthy: !err,
+      locked_model_missing: false,
+      locked_effort_unsupported: false,
+      effort_capability_unknown: false,
+      conflicts: [],
+      stale_models: [],
+      warnings: err ? [err] : [],
+    },
+    warnings: err ? [err] : [],
+    locked_model_missing: false,
   };
 }
 
-export function readMonitorSnapshot(requestedTaskId?: string, eventsLimit = 80): MonitorSnapshot {
+export function readMonitorSnapshot(
+  requestedTaskId?: string,
+  eventsLimit = 80,
+  modelConfig?: ModelConfigSnapshot,
+): MonitorSnapshot {
   const home = getCodexDevHome();
   const tasksDir = join(home, "tasks");
   const activeFile = join(home, "active_task.json");
@@ -344,8 +339,8 @@ export function readMonitorSnapshot(requestedTaskId?: string, eventsLimit = 80):
     ].join("|");
   }
 
-  const modelConfig = readModelConfigSnapshot(home);
-  revision = `${revision}|cfg:${Math.floor(safeMtime(join(home, "config.json")))}:${Math.floor(safeMtime(join(home, "model_catalog.json")))}`;
+  const resolvedModelConfig = modelConfig || emptyModelConfigSnapshot();
+  revision = `${revision}|cfg:${getModelConfigFilesStamp(home)}`;
 
   return {
     source_home: home,
@@ -362,7 +357,7 @@ export function readMonitorSnapshot(requestedTaskId?: string, eventsLimit = 80):
     reviews,
     checkpoints,
     plan_challenge: planChallenge,
-    model_config: modelConfig,
+    model_config: resolvedModelConfig,
     revision,
   };
 }
@@ -372,7 +367,7 @@ export function formatPlainTextSummary(snapshot: MonitorSnapshot): string {
   const policyLine =
     mc.policy.mode === "manual"
       ? `Default Builder Policy: manual (${mc.policy.default_model || "-"}, effort=${mc.policy.reasoning_effort}${mc.policy.locked ? ", locked" : ""})`
-      : `Default Builder Policy: auto (low=${mc.auto_preview.low.model || "-"}/${mc.auto_preview.low.effort}, high=${mc.auto_preview.high.model || "-"}/${mc.auto_preview.high.effort})`;
+      : `Default Builder Policy: auto (low=${mc.auto_preview.low.model || "-"}/${mc.auto_preview.low.effort || "-"}, high=${mc.auto_preview.high.model || "-"}/${mc.auto_preview.high.effort || "-"})`;
   if (!snapshot.state || !snapshot.task) {
     return (
       `Codex Dev Monitor\n` +

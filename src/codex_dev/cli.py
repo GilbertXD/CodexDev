@@ -49,6 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     mp = sub.add_parser("models", help="Show discovered Codex models, capabilities, routing policy, and health.")
     mp.add_argument("--repo", default=None, help="Optional repository path for repo-level config override.")
     mp.add_argument("--refresh", action="store_true", help="Force refresh model catalog via isolated codex app-server.")
+    mp.add_argument("--no-refresh", action="store_true", help="Read local config and catalog without triggering discovery.")
 
     # model-policy
     mpp = sub.add_parser("model-policy", help="Persist global default Builder model policy for new tasks.")
@@ -235,7 +236,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "models":
             repo = Path(args.repo).expanduser().resolve() if args.repo else None
-            _print_json(orch.list_models(repo_path=repo, refresh=args.refresh))
+            _print_json(
+                orch.list_models(
+                    repo_path=repo,
+                    refresh=args.refresh,
+                    allow_auto_refresh=not args.no_refresh,
+                )
+            )
             return 0
 
         if args.command == "model-policy":
