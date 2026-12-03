@@ -600,6 +600,81 @@ def main() -> int:
         )
         summary = "Resumed after mid-turn transient crash and completed."
 
+    elif scenario == "missing_result_exit_zero":
+        (wt / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        emit({"type": "turn.completed"})
+        # Deliberately exit 0 without writing --output-last-message
+        return 0
+
+    elif scenario == "invalid_schema_once_then_valid":
+        (wt / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        if call_index == 1:
+            emit({"type": "turn.completed"})
+            # Missing required fields and includes unexpected extra field
+            bad_obj = {
+                "status": "completed",
+                "summary": "Wrote calc.py",
+                "unexpected_extra": True,
+            }
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_text(json.dumps(bad_obj, indent=2), encoding="utf-8")
+            return 0
+        summary = "Corrected structured output on protocol retry."
+
+    elif scenario == "inconsistent_result_always":
+        (wt / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        emit({"type": "turn.completed"})
+        # Schema-valid JSON, but logically contradictory: status='completed' with error_type='code_error'
+        inconsistent_obj = {
+            "status": "completed",
+            "summary": "Claimed completed despite code_error",
+            "files_changed": ["calc.py"],
+            "commands_run": [{"command": "python3 -m unittest discover -v", "exit_code": 0, "summary": "ok"}],
+            "acceptance_criteria_status": [{"criterion": "Implement multiply", "met": True, "evidence": "done"}],
+            "risks_or_notes": [],
+            "error_type": "code_error",
+            "error_detail": "Contradictory error",
+            "plan_challenge": None,
+        }
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(json.dumps(inconsistent_obj, indent=2), encoding="utf-8")
+        return 0
+
+    elif scenario == "false_files_changed_claim":
+        (wt / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+        emit({"type": "turn.completed"})
+        # Schema-valid JSON, but falsely reports a non-existent file and omits calc.py
+        dishonest_obj = {
+            "status": "completed",
+            "summary": "Implemented multiply",
+            "files_changed": ["phantom.py"],
+            "commands_run": [{"command": "python3 -m unittest discover -v", "exit_code": 0, "summary": "ok"}],
+            "acceptance_criteria_status": [{"criterion": "Implement multiply", "met": True, "evidence": "done"}],
+            "risks_or_notes": [],
+            "error_type": "none",
+            "error_detail": "",
+            "plan_challenge": None,
+        }
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(json.dumps(dishonest_obj, indent=2), encoding="utf-8")
+        return 0
+
     else:
         summary = f"Unknown scenario {scenario}"
 

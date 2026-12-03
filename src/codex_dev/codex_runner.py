@@ -22,10 +22,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import ENFORCED_SANDBOX_MODE, get_codex_home, validate_sandbox_mode
+from .result_schema import SCHEMA_PATH, load_and_validate_builder_result
 from .state import TaskStore, atomic_write_json, atomic_write_text, utc_now
-
-
-SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "codex_result.schema.json"
 
 VALID_BUILDER_ISOLATION = {"strict", "inherit"}
 STRICT_DISABLED_FEATURES = (
@@ -179,6 +177,7 @@ class CodexRunOutcome:
     session_strategy: str = "new"
     resume_fallback_reason: str | None = None
     has_model_progress: bool = False
+    result_validation: dict[str, Any] | None = None
 
 
 ENV_ERROR_TYPES = frozenset({"permission_denied", "missing_dependency", "environment_error"})
@@ -243,7 +242,7 @@ def classify_environment_exception(outcome: CodexRunOutcome) -> dict[str, Any] |
 
     Strictly separates environment/sandbox/dependency blockers from normal code/test/compile failures.
     """
-    if outcome.cancelled or outcome.timed_out:
+    if outcome.cancelled or outcome.timed_out or outcome.failure_category == "invalid_builder_result":
         return None
 
     sr = outcome.structured_result if isinstance(outcome.structured_result, dict) else None
@@ -660,11 +659,12 @@ def build_retry_prompt(
 ) -> str:
     """Build prompt for Retry mode (resume for mid-turn transient/partial; new session for env/startup)."""
     if is_resume:
-        header = (
-            "=== CONTINUE INCOMPLETE EXECUTION (RESUME SESSION) ==="
-            if retry_kind == "partial"
-            else "=== ENVIRONMENT / TRANSIENT RETRY (RESUME SESSION — PERMISSIONS UNCHANGED) ==="
-        )
+        if retry_kind == "partial":
+            header = "=== CONTINUE INCOMPLETE EXECUTION (RESUME SESSION) ==="
+        elif retry_kind == "protocol":
+            header = "=== PROTOCOL / STRUCTURED OUTPUT RETRY (RESUME SESSION — QUOTAS PRESERVED) ==="
+        else:
+            header = "=== ENVIRONMENT / TRANSIENT RETRY (RESUME SESSION — PERMISSIONS UNCHANGED) ==="
         parts = [
             header,
             retry_context.strip(),
@@ -698,12 +698,22 @@ def build_retry_prompt(
             ]
         )
     parts.extend(_builder_checks_lines(builder_checks))
+    section_title = (
+        "=== PROTOCOL / STRUCTURED OUTPUT RETRY CONTEXT (QUOTAS PRESERVED) ==="
+        if retry_kind == "protocol"
+        else "=== ENVIRONMENT RETRY CONTEXT (PERMISSIONS UNCHANGED) ==="
+    )
+    section_end = (
+        "=== END PROTOCOL RETRY CONTEXT ==="
+        if retry_kind == "protocol"
+        else "=== END ENVIRONMENT RETRY CONTEXT ==="
+    )
     parts.extend(
         [
             "",
-            "=== ENVIRONMENT RETRY CONTEXT (PERMISSIONS UNCHANGED) ===",
+            section_title,
             retry_context.strip(),
-            "=== END ENVIRONMENT RETRY CONTEXT ===",
+            section_end,
         ]
     )
     if feedback_text and feedback_text.strip():
@@ -1193,17 +1203,9 @@ def _format_stderr_tail(chunks: list[str], *, max_lines: int = 40) -> str:
 
 
 def _has_valid_result_file(path: Path) -> bool:
-    """Return True if the --output-last-message file exists and contains a valid JSON object."""
-    if not path.is_file():
-        return False
-    try:
-        raw = path.read_text(encoding="utf-8").strip()
-        if not raw:
-            return False
-        parsed = json.loads(raw)
-        return isinstance(parsed, dict)
-    except (OSError, json.JSONDecodeError):
-        return False
+    """Return True iff the --output-last-message file passes strict JSON Schema and consistency validation."""
+    validated, _, report = load_and_validate_builder_result(path)
+    return bool(validated is not None and report.get("valid"))
 
 
 def _toml_quote(val: str) -> str:
@@ -1784,16 +1786,7 @@ def run_codex_exec(
         fb_outcome.resume_fallback_reason = fb_reason
         return fb_outcome
 
-    structured_result: dict[str, Any] | None = None
-    if result_file_path.is_file():
-        try:
-            raw_res = result_file_path.read_text(encoding="utf-8").strip()
-            if raw_res:
-                parsed = json.loads(raw_res)
-                if isinstance(parsed, dict):
-                    structured_result = parsed
-        except (OSError, json.JSONDecodeError):
-            structured_result = None
+    structured_result, raw_parsed_result, result_validation = load_and_validate_builder_result(result_file_path)
 
     # Save/update canonical RESULT.json snapshot
     effective_exit_code = 0 if (graceful_post_turn_exit and structured_result is not None and not cancelled and not timed_out) else exit_code
@@ -1851,8 +1844,11 @@ def run_codex_exec(
         "raw_jsonl_path": str(raw_jsonl_path),
         "result_file_path": str(result_file_path),
         "codex_result": structured_result,
+        "result_validation": result_validation,
         "stderr_tail": stderr_tail[:2000],
     }
+    if structured_result is None and raw_parsed_result is not None:
+        result_doc["raw_codex_result"] = raw_parsed_result
     atomic_write_json(tdir / "RESULT.json", result_doc)
 
     common_meta = {
@@ -1864,6 +1860,7 @@ def run_codex_exec(
         "execution_mode": execution_mode,
         "session_strategy": session_strategy,
         "has_model_progress": has_model_progress,
+        "result_validation": result_validation,
     }
 
     if cancelled:
@@ -1960,51 +1957,72 @@ def run_codex_exec(
             **common_meta,
         )
 
-    if structured_result:
-        st_val = str(structured_result.get("status") or "").strip().lower()
-        err_type_val = str(structured_result.get("error_type") or "none").strip().lower()
-        if st_val == "plan_challenge":
-            return CodexRunOutcome(
-                ok=True,
-                exit_code=0,
-                timed_out=False,
-                cancelled=False,
-                failure_category=None,
-                error_message=None,
-                duration_sec=duration,
-                structured_result=structured_result,
-                token_usage=latest_usage,
-                events_seen=events_seen,
-                raw_jsonl_path=str(raw_jsonl_path),
-                result_file_path=str(result_file_path),
-                stderr_tail=stderr_tail,
-                **common_meta,
-            )
-        if st_val in ("failed", "blocked") or err_type_val in ENV_ERROR_TYPES:
-            err_detail_val = str(structured_result.get("error_detail") or "").strip()
-            summary_val = str(structured_result.get("summary") or "").strip()
-            err_msg = err_detail_val or summary_val or f"Codex reported status={st_val}"
-            fail_cat = (
-                "environment_failure"
-                if err_type_val in ENV_ERROR_TYPES
-                else ("builder_blocked" if st_val == "blocked" else "execution_failure")
-            )
-            return CodexRunOutcome(
-                ok=False,
-                exit_code=exit_code,
-                timed_out=False,
-                cancelled=False,
-                failure_category=fail_cat,
-                error_message=err_msg,
-                duration_sec=duration,
-                structured_result=structured_result,
-                token_usage=latest_usage,
-                events_seen=events_seen,
-                raw_jsonl_path=str(raw_jsonl_path),
-                result_file_path=str(result_file_path),
-                stderr_tail=stderr_tail,
-                **common_meta,
-            )
+    if structured_result is None or not result_validation.get("valid"):
+        err_msg = (
+            str(result_validation.get("reason") or "").strip()
+            or "Codex CLI exited 0 without a valid schema-conforming Builder result."
+        )
+        return CodexRunOutcome(
+            ok=False,
+            exit_code=effective_exit_code,
+            timed_out=False,
+            cancelled=False,
+            failure_category="invalid_builder_result",
+            error_message=err_msg[:1000],
+            duration_sec=duration,
+            structured_result=None,
+            token_usage=latest_usage,
+            events_seen=events_seen,
+            raw_jsonl_path=str(raw_jsonl_path),
+            result_file_path=str(result_file_path),
+            stderr_tail=stderr_tail,
+            **common_meta,
+        )
+
+    st_val = str(structured_result.get("status") or "").strip().lower()
+    err_type_val = str(structured_result.get("error_type") or "none").strip().lower()
+    if st_val == "plan_challenge":
+        return CodexRunOutcome(
+            ok=True,
+            exit_code=0,
+            timed_out=False,
+            cancelled=False,
+            failure_category=None,
+            error_message=None,
+            duration_sec=duration,
+            structured_result=structured_result,
+            token_usage=latest_usage,
+            events_seen=events_seen,
+            raw_jsonl_path=str(raw_jsonl_path),
+            result_file_path=str(result_file_path),
+            stderr_tail=stderr_tail,
+            **common_meta,
+        )
+    if st_val in ("failed", "blocked") or err_type_val in ENV_ERROR_TYPES:
+        err_detail_val = str(structured_result.get("error_detail") or "").strip()
+        summary_val = str(structured_result.get("summary") or "").strip()
+        err_msg = err_detail_val or summary_val or f"Codex reported status={st_val}"
+        fail_cat = (
+            "environment_failure"
+            if err_type_val in ENV_ERROR_TYPES
+            else ("builder_blocked" if st_val == "blocked" else "execution_failure")
+        )
+        return CodexRunOutcome(
+            ok=False,
+            exit_code=exit_code,
+            timed_out=False,
+            cancelled=False,
+            failure_category=fail_cat,
+            error_message=err_msg,
+            duration_sec=duration,
+            structured_result=structured_result,
+            token_usage=latest_usage,
+            events_seen=events_seen,
+            raw_jsonl_path=str(raw_jsonl_path),
+            result_file_path=str(result_file_path),
+            stderr_tail=stderr_tail,
+            **common_meta,
+        )
 
     return CodexRunOutcome(
         ok=True,

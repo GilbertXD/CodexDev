@@ -65,6 +65,7 @@ from .models import (
     select_execution_plan,
     select_model_for_round,
 )
+from .result_schema import cross_check_builder_result_with_diff
 from .state import (
     AGENT_BY_STATE,
     STATE_BLOCKED,
@@ -312,6 +313,37 @@ def _check_post_execution_invariants(
         )
 
     return (None, None)
+
+
+def _format_protocol_retry_feedback(
+    validation_report: dict[str, Any] | None,
+    *,
+    changed_files: list[str],
+) -> str:
+    """Format concise, factual protocol retry context when Builder structured output failed schema/consistency validation."""
+    errors = list((validation_report or {}).get("errors") or [])
+    source_err = str((validation_report or {}).get("source_error") or "invalid_builder_result")
+    lines = [
+        f"- Previous attempt exited 0, but its final structured JSON result failed strict schema/consistency validation (`{source_err}`).",
+        "- This is a communication protocol retry (Repair/Replan quotas were NOT consumed; model, effort, and sandbox permissions are unchanged).",
+    ]
+    if errors:
+        lines.append("- Validation error(s) that MUST be resolved in your final JSON response:")
+        for err in errors[:10]:
+            lines.append(f"  - {err}")
+    if changed_files:
+        lines.append(
+            "- Existing worktree edits were preserved: "
+            + ", ".join(f"`{p}`" for p in changed_files[:20])
+        )
+    lines.extend(
+        [
+            "- Inspect the current worktree, preserve valid edits, finish any remaining required work, and emit a final response strictly conforming to the JSON output schema.",
+            "- Required top-level fields: `status`, `summary`, `files_changed`, `commands_run`, `acceptance_criteria_status`, `risks_or_notes`, `error_type`, `error_detail`, `plan_challenge` (no extra keys, no missing fields).",
+            "- Ensure logical consistency: use `error_type: \"none\"` and `plan_challenge: null` for `completed` / `ready_for_verify` / `build_checkpoint`; use `error_type: \"plan_defect\"` and a non-null `plan_challenge` object ONLY when `status: \"plan_challenge\"`.",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def _format_env_retry_feedback(
@@ -639,6 +671,7 @@ class Orchestrator:
             max_repair_rounds if max_repair_rounds is not None else max(eff_max_verify, eff_max_review)
         )
         max_env_retries = min(1, max(0, int(cfg.get("max_env_retries", 1))))
+        max_protocol_retries = min(2, max(0, int(cfg.get("max_protocol_retries", 1))))
         builder_cfg = cfg.get("builder") if isinstance(cfg.get("builder"), dict) else {}
         _, _, init_writable_dirs = resolve_builder_writable_dirs(
             tdir,
@@ -700,6 +733,8 @@ class Orchestrator:
                 "max_replan_rounds": eff_max_replan,
                 "retry_count": 0,
                 "max_env_retries": max_env_retries,
+                "protocol_retry_count": 0,
+                "max_protocol_retries": max_protocol_retries,
             },
             "model_policy": task_model_policy,
             "model_history": [],
@@ -708,6 +743,9 @@ class Orchestrator:
             "env_prepared": False,
             "env_retry_count": 0,
             "max_env_retries": max_env_retries,
+            "protocol_retry_count": 0,
+            "max_protocol_retries": max_protocol_retries,
+            "protocol_error": None,
             "environment_error": None,
             "sandbox_boundary": initial_boundary,
             "locked_sandbox_boundary": None,
@@ -1334,11 +1372,16 @@ class Orchestrator:
             ) -> tuple[str, str | None]:
                 """Return (primary_prompt, fallback_new_session_prompt)."""
                 if mode == EXECUTION_MODE_RETRY:
+                    retry_file = (
+                        tdir / "PROTOCOL_RETRY_CONTEXT.md"
+                        if eff_retry_kind == "protocol"
+                        else tdir / "ENV_RETRY_CONTEXT.md"
+                    )
                     ctx = (
                         env_retry_feedback
                         or (
-                            (tdir / "ENV_RETRY_CONTEXT.md").read_text(encoding="utf-8")
-                            if (tdir / "ENV_RETRY_CONTEXT.md").is_file()
+                            retry_file.read_text(encoding="utf-8")
+                            if retry_file.is_file()
                             else ""
                         )
                         or feedback_text
@@ -1478,6 +1521,7 @@ class Orchestrator:
                 attempt_timeout: int,
                 remaining_extensions: int,
                 is_env_retry: bool,
+                is_protocol_retry: bool = False,
             ) -> CodexRunOutcome:
                 attempt_num = int(state.get("execution_attempts", 0)) + 1
                 state["execution_attempts"] = attempt_num
@@ -1549,6 +1593,27 @@ class Orchestrator:
                     history_entry["locked"] = selection.locked
                     history_entry["reasoning_effort"] = selection.reasoning_effort
                     history_entry["env_retry"] = True
+                    history_entry["protocol_retry"] = False
+                elif is_protocol_retry:
+                    history_entry = make_model_history_entry(
+                        round_num=repair_round,
+                        role="builder",
+                        model_name=selection.model,
+                        mode=selection.mode,
+                        reason=(
+                            f"Protocol retry {state.get('protocol_retry_count', 1)}/{state.get('max_protocol_retries', 1)} "
+                            f"after invalid_builder_result, retaining model '{selection.model}' and effort '{selection.reasoning_effort}' "
+                            "(no escalation, repair quotas preserved)."
+                        ),
+                        token_usage=att_outcome.token_usage,
+                        execution_mode=EXECUTION_MODE_RETRY,
+                        session_strategy=att_outcome.session_strategy,
+                        thread_id=att_outcome.thread_id,
+                    )
+                    history_entry["locked"] = selection.locked
+                    history_entry["reasoning_effort"] = selection.reasoning_effort
+                    history_entry["env_retry"] = False
+                    history_entry["protocol_retry"] = True
                 else:
                     history_entry = make_model_history_entry(
                         round_num=repair_round,
@@ -1560,6 +1625,7 @@ class Orchestrator:
                         thread_id=att_outcome.thread_id,
                     )
                     history_entry["env_retry"] = False
+                    history_entry["protocol_retry"] = False
                 history_entry["attempt"] = attempt_num
                 if att_outcome.token_usage is None and att_outcome.estimated_token_usage is not None:
                     history_entry["estimated_token_usage"] = att_outcome.estimated_token_usage
@@ -1567,7 +1633,11 @@ class Orchestrator:
 
                 self._sync_diff_stats(state, worktree_path, meta["base_commit"])
 
-                retry_tag = " [Environment Retry]" if is_env_retry else ""
+                retry_tag = (
+                    " [Environment Retry]"
+                    if is_env_retry
+                    else (" [Protocol Retry]" if is_protocol_retry else "")
+                )
                 self.store.append_execution_log(
                     tid,
                     f"Builder Round {repair_round} Attempt {attempt_num}{retry_tag} ({attempt_mode}/{att_outcome.session_strategy} · {selection.model})",
@@ -1591,6 +1661,7 @@ class Orchestrator:
                 attempt_resume_id: str | None,
                 env_retry_feedback: str | None = None,
                 is_env_retry: bool = False,
+                is_protocol_retry: bool = False,
                 eff_retry_kind: str = "environment",
             ) -> CodexRunOutcome:
                 prompt, fallback = _compose_prompts(
@@ -1611,6 +1682,7 @@ class Orchestrator:
                         primary_prompt=prompt, fb_prompt=fallback,
                         attempt_timeout=attempt_timeout, remaining_extensions=remaining_extensions,
                         is_env_retry=is_env_retry,
+                        is_protocol_retry=is_protocol_retry,
                     )
                     result = outcome.structured_result or {}
                     if not outcome.ok or result.get("status") != "build_checkpoint":
@@ -1638,6 +1710,7 @@ class Orchestrator:
                     attempt_mode = EXECUTION_MODE_BUILD
                     attempt_resume_id = outcome.thread_id
                     is_env_retry = False
+                    is_protocol_retry = False
                     full_prompt, _ = _compose_prompts(mode=attempt_mode, is_resume=False)
                     continuation = (
                         f"Checkpoint {checkpoint['checkpoint_id']} saved: {summary}. "
@@ -1709,6 +1782,202 @@ class Orchestrator:
                     "outcome": outcome.__dict__,
                     "state": state,
                 }
+
+            # 4b. Protocol / Structured Result Validation Gate (1 automatic retry, no model escalation, no repair/replan quota consumed)
+            if outcome.failure_category == "invalid_builder_result":
+                first_validation = dict(outcome.result_validation or {})
+                jsonl_paths = [outcome.raw_jsonl_path]
+                proto_retry_count = int(state.get("protocol_retry_count", 0))
+                max_proto_retries = min(2, max(0, int(state.get("max_protocol_retries", cfg.get("max_protocol_retries", 1)))))
+                quotas.setdefault("protocol_retry_count", proto_retry_count)
+                quotas.setdefault("max_protocol_retries", max_proto_retries)
+
+                self.store.append_event(
+                    tid,
+                    phase="execute",
+                    agent="Orchestrator",
+                    event_type="invalid_builder_result_detected",
+                    message=(
+                        f"Builder structured output failed strict validation ({first_validation.get('source_error') or 'invalid_builder_result'}): "
+                        f"{(outcome.error_message or 'missing or invalid structured result')[:240]}"
+                    ),
+                    details={
+                        "source_error": first_validation.get("source_error"),
+                        "errors": list(first_validation.get("errors") or [])[:10],
+                        "protocol_retry_count": proto_retry_count,
+                        "max_protocol_retries": max_proto_retries,
+                        "repair_round": repair_round,
+                    },
+                )
+
+                if proto_retry_count < max_proto_retries:
+                    state["protocol_retry_count"] = proto_retry_count + 1
+                    quotas["protocol_retry_count"] = state["protocol_retry_count"]
+                    quotas["retry_count"] = int(quotas.get("retry_count", 0)) + 1
+                    changed_paths = [
+                        str(f["path"])
+                        for f in (state.get("diff_stats") or {}).get("files", [])
+                        if isinstance(f, dict) and f.get("path")
+                    ]
+                    proto_fb = _format_protocol_retry_feedback(
+                        first_validation,
+                        changed_files=changed_paths,
+                    )
+                    atomic_write_text(tdir / "PROTOCOL_RETRY_CONTEXT.md", proto_fb + "\n")
+                    self.store.append_event(
+                        tid,
+                        phase="execute",
+                        agent="Orchestrator",
+                        event_type="protocol_retry_started",
+                        message=(
+                            f"Starting protocol retry {state['protocol_retry_count']}/{max_proto_retries} "
+                            f"after invalid_builder_result (mode=retry, session={'resume' if outcome.thread_id else 'new'}, "
+                            f"model={selection.model}, effort={selection.reasoning_effort}, repair_round={repair_round} unchanged)."
+                        ),
+                        details={
+                            "protocol_retry_count": state["protocol_retry_count"],
+                            "max_protocol_retries": max_proto_retries,
+                            "repair_round": repair_round,
+                            "model": selection.model,
+                            "reasoning_effort": selection.reasoning_effort,
+                            "first_validation": first_validation,
+                        },
+                    )
+                    outcome = _run_builder(
+                        attempt_mode=EXECUTION_MODE_RETRY,
+                        attempt_resume_id=outcome.thread_id,
+                        env_retry_feedback=proto_fb,
+                        is_env_retry=False,
+                        is_protocol_retry=True,
+                        eff_retry_kind="protocol",
+                    )
+                    jsonl_paths.append(outcome.raw_jsonl_path)
+
+                    if outcome.cancelled:
+                        self.store.transition(
+                            tid,
+                            state,
+                            STATE_BLOCKED,
+                            event_type="builder_cancelled",
+                            message=outcome.error_message or "Builder execution cancelled.",
+                            failure_category="cancelled",
+                            last_error=outcome.error_message,
+                        )
+                        return {"ok": False, "task_id": tid, "outcome": outcome.__dict__, "state": state}
+
+                    if outcome.failure_category == "upstream_connectivity_failure":
+                        err_msg = (outcome.error_message or "Codex CLI upstream connectivity failure.")[:800]
+                        state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                        state["next_retry_prefer_resume"] = bool(outcome.has_model_progress and outcome.thread_id)
+                        state["next_retry_kind"] = "transient" if outcome.has_model_progress else "protocol"
+                        self.store.transition(
+                            tid,
+                            state,
+                            STATE_BLOCKED,
+                            event_type="upstream_connectivity_blocked",
+                            message=f"Builder aborted due to upstream connectivity failure during protocol retry (quotas preserved): {err_msg[:300]}",
+                            failure_category="upstream_connectivity_failure",
+                            last_error=err_msg,
+                            details={"stage": "execute", "exit_code": outcome.exit_code, "repair_round": repair_round},
+                        )
+                        return {
+                            "ok": False,
+                            "stage": "execute",
+                            "next_action": "blocked_connectivity",
+                            "task_id": tid,
+                            "outcome": outcome.__dict__,
+                            "state": state,
+                        }
+
+                    if outcome.failure_category != "invalid_builder_result":
+                        state["protocol_error"] = None
+                        self.store.append_event(
+                            tid,
+                            phase="execute",
+                            agent="Orchestrator",
+                            event_type="protocol_retry_succeeded",
+                            message=(
+                                f"Protocol retry {state['protocol_retry_count']}/{max_proto_retries} produced a "
+                                f"schema-valid Builder result (ok={outcome.ok}, repair quotas preserved)."
+                            ),
+                            details={
+                                "protocol_retry_count": state["protocol_retry_count"],
+                                "repair_round": repair_round,
+                                "ok": outcome.ok,
+                            },
+                        )
+
+                if outcome.failure_category == "invalid_builder_result":
+                    retry_validation = dict(outcome.result_validation or {})
+                    changed_paths = [
+                        str(f["path"])
+                        for f in (state.get("diff_stats") or {}).get("files", [])
+                        if isinstance(f, dict) and f.get("path")
+                    ]
+                    proto_report = {
+                        "reported_at": utc_now(),
+                        "failure_category": "invalid_builder_result",
+                        "source_error": retry_validation.get("source_error") or first_validation.get("source_error"),
+                        "detail": (outcome.error_message or retry_validation.get("reason") or "Invalid Builder structured result.")[:800],
+                        "first_validation": first_validation,
+                        "retry_validation": retry_validation if len(jsonl_paths) > 1 else None,
+                        "protocol_retry_count": int(state.get("protocol_retry_count", 0)),
+                        "max_protocol_retries": max_proto_retries,
+                        "repair_round": repair_round,
+                        "repair_round_consumed": False,
+                        "model": selection.model,
+                        "reasoning_effort": selection.reasoning_effort,
+                        "model_escalated": False,
+                        "worktree_path": str(worktree_path),
+                        "worktree_preserved": worktree_path.is_dir(),
+                        "files_changed_count": int((state.get("diff_stats") or {}).get("files_changed_count", 0)),
+                        "files_changed": changed_paths,
+                        "raw_jsonl_paths": jsonl_paths,
+                        "result_file_path": outcome.result_file_path,
+                    }
+                    atomic_write_json(tdir / "PROTOCOL_ERROR_REPORT.json", proto_report)
+                    state["protocol_error"] = proto_report
+                    state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                    state["next_retry_prefer_resume"] = bool(outcome.thread_id)
+                    state["next_retry_kind"] = "protocol"
+                    self.store.append_execution_log(
+                        tid,
+                        "Invalid Builder Result Blocked (Protocol Failure)",
+                        f"- Source error: `{proto_report['source_error']}`\n"
+                        f"- Protocol retries used: `{state['protocol_retry_count']}/{max_proto_retries}` (Repair round preserved at `{repair_round}`)\n"
+                        f"- Errors:\n" + "\n".join(f"  - {e}" for e in (retry_validation.get("errors") or first_validation.get("errors") or [])[:10]) + "\n",
+                    )
+                    self.store.transition(
+                        tid,
+                        state,
+                        STATE_BLOCKED,
+                        event_type="invalid_builder_result_blocked",
+                        message=(
+                            f"Builder output failed strict schema/consistency validation after "
+                            f"{state['protocol_retry_count']}/{max_proto_retries} protocol retry(s) "
+                            f"(repair quotas preserved): {proto_report['detail'][:260]}"
+                        ),
+                        agent="Antigravity (Architect)",
+                        failure_category="invalid_builder_result",
+                        last_error=proto_report["detail"],
+                        details={
+                            "source_error": proto_report["source_error"],
+                            "errors": list((retry_validation.get("errors") or first_validation.get("errors") or []))[:10],
+                            "protocol_retry_count": state["protocol_retry_count"],
+                            "max_protocol_retries": max_proto_retries,
+                            "repair_round": repair_round,
+                            "worktree_preserved": True,
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "stage": "execute",
+                        "next_action": "blocked_invalid_builder_result",
+                        "task_id": tid,
+                        "outcome": outcome.__dict__,
+                        "protocol_report": proto_report,
+                        "state": state,
+                    }
 
             # 5. Separate Environment Exception Handling (max 1 automatic retry, no model escalation, no permission expansion, no repair/replan quota consumed)
             env_exc = classify_environment_exception(outcome)
@@ -1896,18 +2165,40 @@ class Orchestrator:
                     state["next_execution_mode"] = EXECUTION_MODE_RETRY
                     state["next_retry_prefer_resume"] = True
                     state["next_retry_kind"] = "transient"
-                target_st = STATE_BLOCKED if outcome.failure_category == "builder_blocked" else STATE_FAILED
+                if outcome.failure_category == "invalid_builder_result":
+                    state["next_execution_mode"] = EXECUTION_MODE_RETRY
+                    state["next_retry_prefer_resume"] = bool(outcome.thread_id)
+                    state["next_retry_kind"] = "protocol"
+                target_st = (
+                    STATE_BLOCKED
+                    if outcome.failure_category in {"builder_blocked", "invalid_builder_result"}
+                    else STATE_FAILED
+                )
                 self.store.transition(
                     tid,
                     state,
                     target_st,
-                    event_type="builder_blocked" if target_st == STATE_BLOCKED else "builder_failed",
+                    event_type=(
+                        "invalid_builder_result_blocked"
+                        if outcome.failure_category == "invalid_builder_result"
+                        else ("builder_blocked" if target_st == STATE_BLOCKED else "builder_failed")
+                    ),
                     message=outcome.error_message or f"Builder failed (exit={outcome.exit_code})",
                     failure_category=outcome.failure_category or "execution_failure",
                     last_error=outcome.error_message,
                     details={"exit_code": outcome.exit_code, "timed_out": outcome.timed_out},
                 )
-                return {"ok": False, "task_id": tid, "outcome": outcome.__dict__, "state": state}
+                return {
+                    "ok": False,
+                    **(
+                        {"next_action": "blocked_invalid_builder_result"}
+                        if outcome.failure_category == "invalid_builder_result"
+                        else {}
+                    ),
+                    "task_id": tid,
+                    "outcome": outcome.__dict__,
+                    "state": state,
+                }
 
             # 6. Structured Plan Challenge Gate (Replan trigger with strict evidence validation)
             sr_status = str((outcome.structured_result or {}).get("status") or "").strip().lower()
@@ -2102,7 +2393,31 @@ class Orchestrator:
                     "state": state,
                 }
 
-            # 8. Builder completed cleanly -> create stage-level framework checkpoint commit before VERIFYING
+            # 8. Builder completed cleanly -> cross-check self-reported files against real Git diff, then create checkpoint before VERIFYING
+            diff_cross_check = cross_check_builder_result_with_diff(
+                outcome.structured_result,
+                list(round_delta.get("all_changed_files") or []),
+            )
+            result_doc_disk = read_json(tdir / "RESULT.json")
+            if isinstance(result_doc_disk, dict):
+                result_doc_disk["diff_cross_check"] = diff_cross_check
+                atomic_write_json(tdir / "RESULT.json", result_doc_disk)
+            state["last_result_cross_check"] = diff_cross_check
+            if diff_cross_check["has_discrepancy"]:
+                self.store.append_event(
+                    tid,
+                    phase="execute",
+                    agent="Orchestrator",
+                    event_type="builder_result_diff_discrepancy",
+                    message=(
+                        "Builder self-reported files_changed differed from actual Git diff "
+                        f"(reported_not_in_diff={len(diff_cross_check['reported_not_in_diff'])}, "
+                        f"actual_not_reported={len(diff_cross_check['actual_not_reported'])}); "
+                        "using actual Git diff as source of truth."
+                    ),
+                    details=diff_cross_check,
+                )
+
             state["build_in_progress"] = False
             cp_stage = _stage_for_mode(exec_plan.execution_mode)
             cp_summary = str((outcome.structured_result or {}).get("summary") or f"Builder {exec_plan.execution_mode} round {repair_round}").strip()
@@ -2585,6 +2900,8 @@ class Orchestrator:
                 out["preflight"] = exec_res["preflight"]
             if "environment_report" in exec_res:
                 out["environment_report"] = exec_res["environment_report"]
+            if "protocol_report" in exec_res:
+                out["protocol_report"] = exec_res["protocol_report"]
             if "plan_challenge" in exec_res:
                 out["plan_challenge"] = exec_res["plan_challenge"]
             return out
@@ -3362,6 +3679,7 @@ class Orchestrator:
         verification = read_json(tdir / "verification.json")
         result = read_json(tdir / "RESULT.json")
         environment_report = read_json(tdir / "ENVIRONMENT_REPORT.json")
+        protocol_error_report = read_json(tdir / "PROTOCOL_ERROR_REPORT.json")
         preflight_report = read_json(tdir / "PREFLIGHT_REPORT.json")
         plan_challenge = read_json(tdir / "PLAN_CHALLENGE.json")
         reviews = read_json(tdir / "reviews.json", default=[])
@@ -3374,6 +3692,7 @@ class Orchestrator:
             "verification": verification,
             "result": result,
             "environment_report": environment_report,
+            "protocol_error_report": protocol_error_report,
             "preflight_report": preflight_report,
             "plan_challenge": plan_challenge,
             "reviews": reviews,

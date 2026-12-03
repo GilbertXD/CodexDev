@@ -38,6 +38,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_review_repairs": 3,
     "max_replan_rounds": 2,
     "max_env_retries": 1,
+    "max_protocol_retries": 1,
     "codex_timeout_sec": 600,
     "codex_idle_timeout_sec": 300,
     "codex_post_turn_grace_sec": 4,

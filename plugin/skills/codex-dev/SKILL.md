@@ -96,7 +96,7 @@ Check the returned JSON `next_action`:
     ```
   - Then run `codex-dev run-round --task-id <task_id>`.
 - `challenge_rejected_retry` → Framework rejected an unsubstantiated `plan_challenge` without consuming Replan quota; re-run `codex-dev run-round --task-id <task_id>`.
-- `blocked_dependency_prepare` / `blocked_connectivity` / `blocked_environment` → Resolve the host dependency/network/environment issue without consuming Repair or Replan quotas, then resume `codex-dev run-round --task-id <task_id>`.
+- `blocked_dependency_prepare` / `blocked_connectivity` / `blocked_environment` / `blocked_invalid_builder_result` → Resolve the host dependency/network/environment or Builder structured-output protocol issue without consuming Repair or Replan quotas, then resume `codex-dev run-round --task-id <task_id>`.
 - `repair_available` → Verification failed (or post-execution invariant triggered). Verifier deterministically wrote `FEEDBACK.md` without LLM involvement. Simply run `codex-dev run-round --task-id <task_id>` to execute Verification Repair (R1–R2 Resume same model; R3+ fresh session + model escalation).
 - `blocked_retry_limit` → Repair quota reached. Stop and report diagnostics + checkpoint history to the user.
 

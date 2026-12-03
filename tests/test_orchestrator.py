@@ -2307,6 +2307,9 @@ Add standalone documents with migration, API, and integration tests.
                 cps = self.orch.list_checkpoints(tid)["checkpoints"]
                 self.assertEqual([cp["files_changed"] for cp in cps], [["data.py"]])
                 self.assertEqual(cps[0]["verification_status"], "unverified")
+                if scenario == "layered_build_missing_result":
+                    self.assertEqual(result["state"]["failure_category"], "invalid_builder_result")
+                    self.assertEqual(result["state"]["quotas"]["verify_repair_count"], 0)
 
     def test_39_verify_repair_2_round_resume_then_escalate_new_session(self) -> None:
         repo = _create_python_repo(self.tmp_path / "vr_3round_repo")
@@ -2645,6 +2648,137 @@ Add standalone documents with migration, API, and integration tests.
         code, rb_out = run_cli(["rollback", "--task-id", tid, "--to", "base", "--reason", "CLI rollback check"])
         self.assertEqual(code, 0)
         self.assertTrue(rb_out["clean"])
+
+    def test_45_strict_builder_result_schema_consistency_protocol_retry_and_diff_cross_check(self) -> None:
+        from codex_dev.result_schema import validate_builder_result
+
+        # A. Direct unit checks: schema strictness (no defaults filled, no bool-as-int, no additionalProperties)
+        valid_base = {
+            "status": "completed",
+            "summary": "Implemented feature",
+            "files_changed": ["calc.py"],
+            "commands_run": [{"command": "python3 -m unittest", "exit_code": 0, "summary": "ok"}],
+            "acceptance_criteria_status": [{"criterion": "Add multiply", "met": True, "evidence": "passed"}],
+            "risks_or_notes": [],
+            "error_type": "none",
+            "error_detail": "",
+            "plan_challenge": None,
+        }
+        self.assertTrue(validate_builder_result(valid_base)["valid"])
+
+        # Missing required field must fail without mutating input
+        missing = dict(valid_base)
+        del missing["plan_challenge"]
+        res_missing = validate_builder_result(missing)
+        self.assertFalse(res_missing["valid"])
+        self.assertFalse(res_missing["schema_valid"])
+        self.assertNotIn("plan_challenge", missing)
+
+        # Extra property must fail
+        extra = {**valid_base, "extra_field": 123}
+        self.assertFalse(validate_builder_result(extra)["schema_valid"])
+
+        # bool for integer exit_code must fail
+        bool_exit = {
+            **valid_base,
+            "commands_run": [{"command": "pytest", "exit_code": True, "summary": "bad"}],
+        }
+        self.assertFalse(validate_builder_result(bool_exit)["schema_valid"])
+
+        # Logical consistency violations on schema-valid payloads
+        bad_completed_unmet = {
+            **valid_base,
+            "acceptance_criteria_status": [{"criterion": "Add multiply", "met": False, "evidence": "not done"}],
+        }
+        r_unmet = validate_builder_result(bad_completed_unmet)
+        self.assertTrue(r_unmet["schema_valid"])
+        self.assertFalse(r_unmet["consistency_valid"])
+
+        bad_plan_challenge_null = {
+            **valid_base,
+            "status": "plan_challenge",
+            "error_type": "plan_defect",
+            "plan_challenge": None,
+        }
+        self.assertFalse(validate_builder_result(bad_plan_challenge_null)["consistency_valid"])
+
+        bad_blocked_none = {
+            **valid_base,
+            "status": "blocked",
+            "error_type": "none",
+            "error_detail": "blocked",
+        }
+        self.assertFalse(validate_builder_result(bad_blocked_none)["consistency_valid"])
+
+        # B. CLI exits 0 with missing result file -> 1 automatic protocol retry, then BLOCKED (no repair quota burned)
+        repo_miss = _create_python_repo(self.tmp_path / "missing_res_repo")
+        rec_miss = self.tmp_path / "missing_res_rec.json"
+        os.environ["MOCK_CODEX_SCENARIO"] = "missing_result_exit_zero"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec_miss)
+
+        tid_miss = self.orch.init_task(name="Missing result exit 0", repo_path=repo_miss)["task"]["task_id"]
+        self.orch.save_plan(tid_miss, PLAN_PY)
+        out_miss = self.orch.run_round(tid_miss)
+        self.assertFalse(out_miss["ok"])
+        self.assertEqual(out_miss["next_action"], "blocked_invalid_builder_result")
+        self.assertIsNone(out_miss["verification"])
+        self.assertEqual(out_miss["state"]["status"], STATE_BLOCKED)
+        self.assertEqual(out_miss["state"]["failure_category"], "invalid_builder_result")
+        self.assertEqual(out_miss["state"]["protocol_retry_count"], 1)
+        self.assertEqual(out_miss["state"]["repair_round"], 0)
+        self.assertEqual(out_miss["state"]["quotas"]["verify_repair_count"], 0)
+        calls_miss = json.loads(rec_miss.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls_miss), 2)
+        self.assertEqual(calls_miss[0]["model"], calls_miss[1]["model"])
+        self.assertEqual(calls_miss[0]["reasoning_effort"], calls_miss[1]["reasoning_effort"])
+
+        # C. Invalid schema on attempt 1 -> automatic protocol retry recovers cleanly without consuming repair quota
+        repo_rec = _create_python_repo(self.tmp_path / "invalid_schema_once_repo")
+        rec_once = self.tmp_path / "invalid_schema_once_rec.json"
+        os.environ["MOCK_CODEX_SCENARIO"] = "invalid_schema_once_then_valid"
+        os.environ["MOCK_CODEX_RECORD_FILE"] = str(rec_once)
+
+        tid_once = self.orch.init_task(name="Invalid schema once then valid", repo_path=repo_rec)["task"]["task_id"]
+        self.orch.save_plan(tid_once, PLAN_PY)
+        out_once = self.orch.run_round(tid_once)
+        self.assertTrue(out_once["ok"])
+        self.assertEqual(out_once["next_action"], "review_required")
+        self.assertEqual(out_once["state"]["protocol_retry_count"], 1)
+        self.assertEqual(out_once["state"]["repair_round"], 0)
+        self.assertEqual(out_once["state"]["quotas"]["verify_repair_count"], 0)
+        calls_once = json.loads(rec_once.read_text(encoding="utf-8"))
+        self.assertEqual(len(calls_once), 2)
+        self.assertEqual(calls_once[1]["subcommand"], "resume")
+        self.assertEqual(calls_once[0]["model"], calls_once[1]["model"])
+
+        # D. Schema-valid but logically inconsistent payload -> rejected as invalid_builder_result after 1 retry
+        repo_inc = _create_python_repo(self.tmp_path / "inconsistent_res_repo")
+        os.environ["MOCK_CODEX_SCENARIO"] = "inconsistent_result_always"
+        os.environ.pop("MOCK_CODEX_RECORD_FILE", None)
+
+        tid_inc = self.orch.init_task(name="Inconsistent result", repo_path=repo_inc)["task"]["task_id"]
+        self.orch.save_plan(tid_inc, PLAN_PY)
+        out_inc = self.orch.run_round(tid_inc)
+        self.assertFalse(out_inc["ok"])
+        self.assertEqual(out_inc["next_action"], "blocked_invalid_builder_result")
+        self.assertEqual(out_inc["state"]["failure_category"], "invalid_builder_result")
+        self.assertEqual(out_inc["protocol_report"]["source_error"], "consistency_violation")
+        self.assertEqual(out_inc["state"]["quotas"]["verify_repair_count"], 0)
+
+        # E. Schema-valid payload with dishonest files_changed -> cross-checked against actual Git diff
+        repo_xc = _create_python_repo(self.tmp_path / "false_files_repo")
+        os.environ["MOCK_CODEX_SCENARIO"] = "false_files_changed_claim"
+        tid_xc = self.orch.init_task(name="Cross check files_changed", repo_path=repo_xc)["task"]["task_id"]
+        self.orch.save_plan(tid_xc, PLAN_PY)
+        out_xc = self.orch.run_round(tid_xc)
+        self.assertTrue(out_xc["ok"])
+        cross = out_xc["state"]["last_result_cross_check"]
+        self.assertTrue(cross["has_discrepancy"])
+        self.assertEqual(cross["reported_not_in_diff"], ["phantom.py"])
+        self.assertEqual(cross["actual_not_reported"], ["calc.py"])
+        res_disk = self.orch.get_status(tid_xc)["result"]
+        self.assertEqual(res_disk["diff_cross_check"], cross)
+        self.assertTrue(res_disk["result_validation"]["valid"])
 
 
 if __name__ == "__main__":
