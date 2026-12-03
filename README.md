@@ -28,7 +28,7 @@ Codex Dev Monitor (MCP App Side Panel · Minimal Monochrome)
 | **Control & Architecture** | Antigravity (`/codex-dev` Skill) | Only control surface; authors versioned `PLAN.md`, decides model policy, evaluates `plan_challenge` / rollback decisions, and performs semantic Code Review. |
 | **Builder** | Codex CLI (`codex exec` / `resume`) | Executes plans non-interactively in an isolated Git Worktree with double-locked `-s workspace-write`, per-task `CODEX_HOME`, `--json`, and `--output-schema`. |
 | **Orchestrator** | Python (`src/codex_dev/`, `~/.local/bin/codex-dev`) | 9-state deterministic state machine, 5-mode execution router, stage-level checkpoint & rollback engine, separated quotas (`verify_repair`, `review_repair`, `replan`, `retry`), independent verification, and diff/contract auditing. |
-| **Monitor UI** | MCP App (`mcp-app/`, `codex-dev_monitor`) | Strictly read-only Antigravity `aux_pane` & `global` side panel (`@modelcontextprotocol/ext-apps`) showing execution mode, session strategy, plan version, quotas, and checkpoint timeline. |
+| **Monitor UI** | MCP App (`mcp-app/`, `codex-dev_monitor`) | Antigravity `aux_pane` & `global` side panel (`@modelcontextprotocol/ext-apps`) opening on the Initial Page by default, showing live telemetry (execution mode, session strategy, plan version, quotas, checkpoints) plus minimal-privilege default Builder model configuration for new tasks. |
 
 ## Installation
 

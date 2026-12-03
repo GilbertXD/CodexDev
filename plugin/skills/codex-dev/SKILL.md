@@ -2,12 +2,12 @@
 name: codex-dev
 description: >-
   Antigravity x Codex CLI automated development workflow (Plan -> Prepare -> Execute -> Checkpoint -> Verify -> Review -> Repair/Replan -> Complete).
-  Use when the user invokes /codex-dev or asks to develop, refactor, or fix code in any Git repository with Antigravity as Architect/Reviewer, Codex CLI as Builder in an isolated Git worktree, deterministic Python orchestration, framework-managed fine-grained checkpoints, and the read-only Codex Dev Monitor side panel.
+  Use when the user invokes /codex-dev or asks to develop, refactor, or fix code in any Git repository with Antigravity as Architect/Reviewer, Codex CLI as Builder in an isolated Git worktree, deterministic Python orchestration, framework-managed fine-grained checkpoints, and the Codex Dev Monitor side panel (live telemetry + Builder model configuration).
 ---
 
 # Codex Dev — Antigravity × Codex CLI Workflow
 
-You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Builder**. The **Python Orchestrator** (`codex-dev`) manages the deterministic state machine, isolated Git worktrees, framework-managed stage-level checkpoints, 5 execution modes, environment readiness gates, independent verification, and persistent artifacts under `~/.codex-dev/`. The **Codex Dev Monitor** MCP App side panel is strictly read-only.
+You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Builder**. The **Python Orchestrator** (`codex-dev`) manages the deterministic state machine, isolated Git worktrees, framework-managed stage-level checkpoints, 5 execution modes, environment readiness gates, independent verification, and persistent artifacts under `~/.codex-dev/`. The **Codex Dev Monitor** MCP App side panel provides live task telemetry and minimal-privilege global Builder model configuration for new tasks.
 
 **Antigravity chat is the sole control surface.** Never ask the user to manually copy `PLAN.md` or run orchestrator shell commands themselves.
 
@@ -26,10 +26,12 @@ You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Bui
    - **Replan** (`new`): Triggered when Builder submits a substantive, evidence-backed `plan_challenge` and Planner accepts it (with optional deterministic rollback via `codex-dev replan --decision accept`), locking `PLAN.v<N+1>.md` + retained work summary.
    - **Retry** (`new` or `resume` by failure state): Handles environment, network, dependency, permission, and transient/partial interruptions without expanding permissions or consuming Verification Repair / Review Repair / Replan quotas.
 4. **Model & reasoning effort policy (strict)**:
-   - Run `codex-dev models --repo <repo>` first to inspect verified `authorized_models`, `complexity_routing`, `effort_by_complexity`, and policy (`auto` vs `manual`).
+   - Run `codex-dev models --repo <repo>` first (add `--refresh` if discovery is stale) to inspect dynamically discovered `authorized_models` (from isolated `codex app-server` `model/list`, with local `models_cache.json` fallback), per-model `supported_efforts`, and the current persisted `model_policy` (`auto` vs `manual`).
+   - **Respect human locks**: If the user locked the Builder model (`locked: true`) or reasoning effort (`effort_locked: true`) in global/sidebar config, Planner **must not** override, unlock, or silently substitute it (nor switch mode away from `manual`).
+   - **Explicit user model/effort in `/codex-dev`**: If the user explicitly specifies a model and/or reasoning effort in their `/codex-dev` prompt, switch **that task** to `manual` mode via `--model-mode manual --model <id> --lock-model [--reasoning-effort <effort> --lock-effort]` without mutating the global default `auto` policy.
    - `max` and `ultra` reasoning efforts are **permanently disabled** and rejected. Never guess unverified model IDs.
    - **Reviewer model**: Inherits your current Antigravity session model by default.
-5. **Read-only Monitor**: After initializing a task, call `open_monitor` on `codex-dev_monitor` (when connected) to open the read-only side panel (`aux_pane`).
+5. **Monitor side panel**: Call `open_monitor` on `codex-dev_monitor` (when connected). Omit `task_id` to open the Initial Page (before creating a task); pass `{"task_id": "<task_id>"}` after `init` to pin the newly created task in `aux_pane`.
 
 ## Intent Routing
 
@@ -52,8 +54,9 @@ You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Bui
      --repo "<repo_root>" \
      --description "<user request summary>" \
      --complexity <low|medium|high> \
-     [--model-mode manual --model <id> --lock-model]
+     [--model-mode manual --model <id> --lock-model --reasoning-effort <effort> --lock-effort]
    ```
+   *(Only pass `--model-mode` / `--model` / `--reasoning-effort` when the user explicitly requests them in `/codex-dev`; otherwise omit them so the persisted global/sidebar `model_policy` is honored.)*
 4. If `open_monitor` is available, call it with `{"task_id": "<task_id>"}`.
 
 ### Step 2 — Lock `PLAN.md` v1 & Prepare Environment Before Builder (`PLANNED`)

@@ -46,8 +46,20 @@ def build_parser() -> argparse.ArgumentParser:
     ci.add_argument("--overwrite", action="store_true", help="Overwrite existing config.json.")
 
     # models
-    mp = sub.add_parser("models", help="Show authorized models, routing policy, and verified local Codex hints.")
+    mp = sub.add_parser("models", help="Show discovered Codex models, capabilities, routing policy, and health.")
     mp.add_argument("--repo", default=None, help="Optional repository path for repo-level config override.")
+    mp.add_argument("--refresh", action="store_true", help="Force refresh model catalog via isolated codex app-server.")
+
+    # model-policy
+    mpp = sub.add_parser("model-policy", help="Persist global default Builder model policy for new tasks.")
+    mpp.add_argument("--mode", required=True, choices=["auto", "manual"])
+    mpp.add_argument("--model", default=None)
+    mpp.add_argument("--lock-model", action="store_true", default=None)
+    mpp.add_argument("--no-lock-model", dest="lock_model", action="store_false")
+    mpp.add_argument("--reasoning-effort", default=None)
+    mpp.add_argument("--lock-effort", action="store_true", default=None)
+    mpp.add_argument("--no-lock-effort", dest="lock_effort", action="store_false")
+    mpp.add_argument("--refresh", action="store_true")
 
     # init
     ip = sub.add_parser("init", help="Initialize a new task and isolated Git worktree.")
@@ -223,7 +235,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "models":
             repo = Path(args.repo).expanduser().resolve() if args.repo else None
-            _print_json(orch.list_models(repo_path=repo))
+            _print_json(orch.list_models(repo_path=repo, refresh=args.refresh))
+            return 0
+
+        if args.command == "model-policy":
+            _print_json(
+                orch.update_model_policy(
+                    mode=args.mode,
+                    default_model=args.model,
+                    locked=args.lock_model,
+                    reasoning_effort=args.reasoning_effort,
+                    effort_locked=args.lock_effort,
+                    refresh=args.refresh,
+                )
+            )
             return 0
 
         if args.command == "init":

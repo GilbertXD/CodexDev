@@ -75,9 +75,117 @@ def _parse_mock_argv(raw_argv: list[str]) -> argparse.Namespace:
     return args
 
 
+def _default_app_server_models() -> list[dict]:
+    return [
+        {
+            "id": "gpt-6-luna",
+            "displayName": "GPT-6 Luna",
+            "hidden": False,
+            "isDefault": True,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low", "description": "Fast"},
+                {"reasoningEffort": "medium", "description": "Balanced"},
+                {"reasoningEffort": "high", "description": "Deep"},
+                {"reasoningEffort": "xhigh", "description": "Extra deep"},
+                {"reasoningEffort": "max", "description": "Disallowed"},
+                {"reasoningEffort": "ultra", "description": "Disallowed"},
+            ],
+        },
+        {
+            "id": "gpt-6.2-sol",
+            "displayName": "GPT-6.2 Sol",
+            "hidden": False,
+            "isDefault": False,
+            "defaultReasoningEffort": "high",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low", "description": "Fast"},
+                {"reasoningEffort": "medium", "description": "Balanced"},
+                {"reasoningEffort": "high", "description": "Deep"},
+                {"reasoningEffort": "xhigh", "description": "Extra deep"},
+            ],
+        },
+        {
+            "id": "gpt-6.1-terra",
+            "displayName": "GPT-6.1 Terra",
+            "hidden": False,
+            "isDefault": False,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low", "description": "Fast"},
+                {"reasoningEffort": "medium", "description": "Balanced"},
+                {"reasoningEffort": "high", "description": "Deep"},
+            ],
+        },
+        {
+            "id": "gpt-6-astra",
+            "displayName": "GPT-6 Astra",
+            "hidden": False,
+            "isDefault": False,
+            "defaultReasoningEffort": "medium",
+            "supportedReasoningEfforts": [
+                {"reasoningEffort": "low", "description": "Fast"},
+                {"reasoningEffort": "medium", "description": "Balanced"},
+            ],
+        },
+    ]
+
+
+def _run_mock_app_server() -> int:
+    scenario = os.environ.get("MOCK_CODEX_APP_SERVER_SCENARIO", "ok")
+    rec_file = os.environ.get("MOCK_CODEX_APP_SERVER_RECORD_FILE")
+    if rec_file:
+        codex_home = os.environ.get("CODEX_HOME", "")
+        home_entries = sorted(p.name for p in Path(codex_home).iterdir()) if codex_home and Path(codex_home).is_dir() else []
+        cfg_text = (Path(codex_home) / "config.toml").read_text(encoding="utf-8") if codex_home and (Path(codex_home) / "config.toml").is_file() else ""
+        Path(rec_file).write_text(
+            json.dumps({"codex_home": codex_home, "entries": home_entries, "config_toml": cfg_text}, indent=2),
+            encoding="utf-8",
+        )
+
+    if scenario == "crash":
+        sys.stderr.write("mock app-server simulated crash\n")
+        return 1
+    if scenario == "timeout":
+        time.sleep(30)
+        return 0
+
+    models_env = os.environ.get("MOCK_CODEX_MODELS_JSON")
+    models = json.loads(models_env) if models_env else _default_app_server_models()
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+        if req_id is None:
+            continue
+        if method == "initialize":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"userAgent": "mock-codex-app-server/1.0"}})
+        elif method == "model/list":
+            if scenario == "rpc_error":
+                emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32001, "message": "upstream unavailable"}})
+            elif scenario == "paginated":
+                cursor = params.get("cursor")
+                if not cursor:
+                    emit({"jsonrpc": "2.0", "id": req_id, "result": {"data": models[:2], "nextCursor": "page-2"}})
+                else:
+                    emit({"jsonrpc": "2.0", "id": req_id, "result": {"data": models[2:], "nextCursor": None}})
+            else:
+                emit({"jsonrpc": "2.0", "id": req_id, "result": {"data": models, "nextCursor": None}})
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown method {method}"}})
+    return 0
+
+
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "app-server":
+        return _run_mock_app_server()
     if len(sys.argv) < 2 or sys.argv[1] != "exec":
-        sys.stderr.write("mock_codex only supports 'exec' subcommand\n")
+        sys.stderr.write("mock_codex only supports 'exec' and 'app-server' subcommands\n")
         return 2
 
     args = _parse_mock_argv(sys.argv[2:])

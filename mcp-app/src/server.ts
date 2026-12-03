@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { readFileSync, existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -9,12 +11,89 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod";
-import { formatPlainTextSummary, readMonitorSnapshot } from "./stateReader.js";
+import {
+  formatPlainTextSummary,
+  getCodexDevHome,
+  readModelConfigSnapshot,
+  readMonitorSnapshot,
+} from "./stateReader.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MONITOR_URI = "ui://codex-dev/monitor.html";
 
 let cachedHtml: { path: string; mtimeMs: number; text: string } | null = null;
+let bgDiscovery: Promise<void> | null = null;
+
+function runOrchestratorCli(args: string[], timeoutMs = 25000): Promise<Record<string, unknown>> {
+  const home = getCodexDevHome();
+  const envCli = (process.env.CODEX_DEV_CLI_BIN || "").trim();
+  let cmd = "codex-dev";
+  let prefix: string[] = [];
+  if (envCli) {
+    const parts = envCli.split(/\s+/).filter(Boolean);
+    cmd = parts[0];
+    prefix = parts.slice(1);
+  } else if (existsSync(join(home, "runtime", "run_cli.py"))) {
+    cmd = "python3";
+    prefix = [join(home, "runtime", "run_cli.py")];
+  } else if (existsSync(join(homedir(), ".local", "bin", "codex-dev"))) {
+    cmd = join(homedir(), ".local", "bin", "codex-dev");
+  }
+
+  return new Promise((resolve, reject) => {
+    execFile(
+      cmd,
+      [...prefix, "--home", home, ...args],
+      { env: { ...process.env, CODEX_DEV_HOME: home }, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const out = String(stdout || "").trim();
+        const errText = String(stderr || "").trim();
+        if (err) {
+          for (const raw of [errText, out]) {
+            if (!raw) continue;
+            try {
+              const doc = JSON.parse(raw) as Record<string, unknown>;
+              if (typeof doc.error === "string" && doc.error.trim()) {
+                reject(new Error(doc.error.trim()));
+                return;
+              }
+            } catch {
+              // ignore non-JSON
+            }
+          }
+          reject(new Error(errText || out || err.message));
+          return;
+        }
+        try {
+          resolve(out ? (JSON.parse(out) as Record<string, unknown>) : {});
+        } catch (e) {
+          reject(new Error(`Invalid JSON from orchestrator: ${e instanceof Error ? e.message : String(e)}`));
+        }
+      },
+    );
+  });
+}
+
+function maybeRefreshInBackground(): void {
+  if (process.env.CODEX_DEV_DISABLE_AUTO_DISCOVERY === "1" || bgDiscovery) return;
+  if (!readModelConfigSnapshot().stale_catalog) return;
+  bgDiscovery = runOrchestratorCli(["models", "--refresh"], 20000)
+    .then(() => undefined)
+    .catch(() => undefined)
+    .finally(() => {
+      bgDiscovery = null;
+    });
+}
+
+const UpdatePolicySchema = z
+  .object({
+    mode: z.enum(["auto", "manual"]),
+    default_model: z.string().trim().min(1).nullable().optional(),
+    locked: z.boolean().optional(),
+    reasoning_effort: z.enum(["low", "medium", "high", "xhigh"]).nullable().optional(),
+    effort_locked: z.boolean().optional(),
+  })
+  .strict();
 
 function loadMonitorHtml(): string {
   const candidates = [
@@ -55,12 +134,12 @@ export function createMonitorServer(): McpServer {
     {
       title: "Codex Dev Monitor",
       description:
-        "Open the read-only Codex Dev Monitor side panel showing live Antigravity x Codex CLI task state, stages, events, verification results, git diff stats, repair rounds, token usage, and review verdict.",
+        "Open the Codex Dev Monitor side panel on the Initial Page (or a specific task when task_id is provided), with live task telemetry and default Builder model configuration for new tasks.",
       inputSchema: z.object({
         task_id: z
           .string()
           .optional()
-          .describe("Optional task ID to inspect; defaults to the active or most recent task."),
+          .describe("Optional task ID to inspect; omit to open the Initial Page."),
       }),
       annotations: {
         readOnlyHint: true,
@@ -81,6 +160,7 @@ export function createMonitorServer(): McpServer {
       },
     },
     async (args: { task_id?: string }) => {
+      maybeRefreshInBackground();
       // Lightweight initial snapshot so open_monitor responds immediately; UI polls full history via get_monitor_snapshot.
       const snapshot = readMonitorSnapshot(args?.task_id, 40);
       return {
@@ -133,7 +213,74 @@ export function createMonitorServer(): McpServer {
     },
   );
 
-  // 3. Single-file HTML UI resource (`text/html;profile=mcp-app`)
+  // 3. App-only model catalog discovery refresh (isolated codex app-server model/list)
+  registerAppTool(
+    server,
+    "refresh_model_catalog",
+    {
+      title: "Refresh Builder Model Catalog",
+      description: "Refresh discovered Codex Builder models and supported reasoning efforts via isolated codex app-server.",
+      inputSchema: z.object({}).strict(),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      _meta: { ui: { resourceUri: MONITOR_URI, visibility: ["app"] } },
+    },
+    async () => {
+      try {
+        await runOrchestratorCli(["models", "--refresh"], 25000);
+        const mc = readModelConfigSnapshot();
+        return {
+          content: [{ type: "text" as const, text: `Discovered ${mc.models.length} models (${mc.catalog_source}).` }],
+          structuredContent: { ok: mc.catalog_status !== "error", model_config: mc } as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: `Model refresh failed: ${msg}` }],
+          structuredContent: { ok: false, error: msg, model_config: readModelConfigSnapshot() } as unknown as Record<string, unknown>,
+        };
+      }
+    },
+  );
+
+  // 4. App-only minimal-privilege global Builder model policy update (new tasks only)
+  registerAppTool(
+    server,
+    "update_builder_model_policy",
+    {
+      title: "Update Default Builder Model Policy",
+      description: "Persist default Builder model policy in ~/.codex-dev/config.json for newly created tasks only.",
+      inputSchema: UpdatePolicySchema,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      _meta: { ui: { resourceUri: MONITOR_URI, visibility: ["app"] } },
+    },
+    async (args: z.infer<typeof UpdatePolicySchema>) => {
+      const cliArgs = ["model-policy", "--mode", args.mode];
+      if (args.default_model) cliArgs.push("--model", args.default_model);
+      if (args.locked === true) cliArgs.push("--lock-model");
+      else if (args.locked === false) cliArgs.push("--no-lock-model");
+      if (args.reasoning_effort) cliArgs.push("--reasoning-effort", args.reasoning_effort);
+      if (args.effort_locked === true) cliArgs.push("--lock-effort");
+      else if (args.effort_locked === false) cliArgs.push("--no-lock-effort");
+      try {
+        await runOrchestratorCli(cliArgs, 20000);
+        const mc = readModelConfigSnapshot();
+        return {
+          content: [{ type: "text" as const, text: `Saved Builder model policy (${mc.policy.mode}). Applies to new tasks only.` }],
+          structuredContent: { ok: true, model_config: mc } as unknown as Record<string, unknown>,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: "text" as const, text: `Failed to update Builder model policy: ${msg}` }],
+          structuredContent: { ok: false, error: msg, model_config: readModelConfigSnapshot() } as unknown as Record<string, unknown>,
+        };
+      }
+    },
+  );
+
+  // 5. Single-file HTML UI resource (`text/html;profile=mcp-app`)
   registerAppResource(
     server,
     "Codex Dev Monitor",

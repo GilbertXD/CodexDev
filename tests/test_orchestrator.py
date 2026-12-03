@@ -163,6 +163,9 @@ class TestCodexDevOrchestrator(unittest.TestCase):
     def tearDown(self) -> None:
         os.environ.pop("MOCK_CODEX_SCENARIO", None)
         os.environ.pop("MOCK_CODEX_RECORD_FILE", None)
+        os.environ.pop("MOCK_CODEX_APP_SERVER_SCENARIO", None)
+        os.environ.pop("MOCK_CODEX_APP_SERVER_RECORD_FILE", None)
+        os.environ.pop("MOCK_CODEX_MODELS_JSON", None)
         self._tmp.cleanup()
 
     def test_01_normal_execution_persistence_worktree_and_deliver(self) -> None:
@@ -2989,6 +2992,191 @@ Add standalone documents with migration, API, and integration tests.
         self.assertEqual(v4["verification_mode"], "full")
         self.assertTrue(v4["final_full_verified"])
         self.assertEqual(v4["incremental_policy"]["fallback_reason"], "global_or_config_file_changed:shared/settings.py")
+
+    def test_47_dynamic_model_discovery_fallback_lock_enforcement_and_task_isolation(self) -> None:
+        from codex_dev.cli import main as cli_main
+
+        def run_cli(argv: list[str]) -> tuple[int, dict]:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = cli_main(["--home", str(self.orch.home_dir), *argv])
+            return code, json.loads(buf.getvalue())
+
+        # 1. Paginated isolated app-server discovery + max/ultra filtering + no personal config leakage
+        app_rec = self.tmp_path / "app_server_rec.json"
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "paginated"
+        os.environ["MOCK_CODEX_APP_SERVER_RECORD_FILE"] = str(app_rec)
+
+        code, models_out = run_cli(["models", "--refresh"])
+        self.assertEqual(code, 0)
+        self.assertEqual(models_out["catalog_source"], "app_server")
+        self.assertEqual(models_out["catalog_status"], "ok")
+        discovered = {m["id"]: m for m in models_out["models"]}
+        self.assertEqual(set(discovered.keys()), {"gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-astra"})
+        self.assertEqual(discovered["gpt-6-luna"]["supported_efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertNotIn("max", discovered["gpt-6-luna"]["supported_efforts"])
+        self.assertNotIn("ultra", discovered["gpt-6-luna"]["supported_efforts"])
+        self.assertEqual(discovered["gpt-6-astra"]["supported_efforts"], ["low", "medium"])
+
+        # Verify isolated CODEX_HOME used for discovery (no personal skills/mcp/sessions)
+        rec_info = json.loads(app_rec.read_text(encoding="utf-8"))
+        self.assertTrue(Path(rec_info["codex_home"]).resolve().is_relative_to(self.home_dir.resolve()))
+        self.assertNotIn("skills", rec_info["entries"])
+        self.assertNotIn("sessions", rec_info["entries"])
+        self.assertIn("config.toml", rec_info["entries"])
+        self.assertIn("plugins = false", rec_info["config_toml"])
+        self.assertIn("skill_search = false", rec_info["config_toml"])
+
+        # 2. Invalid model / unsupported effort / disallowed effort rejected cleanly
+        with self.assertRaises(InvalidModelError):
+            self.orch.update_model_policy(mode="manual", default_model="nonexistent-model-x")
+        with self.assertRaises(InvalidModelError):
+            self.orch.update_model_policy(mode="manual", default_model="gpt-6-astra", reasoning_effort="xhigh")
+        with self.assertRaises(InvalidModelError):
+            self.orch.update_model_policy(mode="manual", default_model="gpt-6-luna", reasoning_effort="max")
+        with self.assertRaises(InvalidModelError):
+            self.orch.update_model_policy(mode="manual", default_model="gpt-6-luna", reasoning_effort="ultra")
+
+        # 3. Persist manual locked choice via CLI and verify Planner cannot override locks at init_task
+        code, pol_out = run_cli(
+            [
+                "model-policy",
+                "--mode",
+                "manual",
+                "--model",
+                "gpt-6.2-sol",
+                "--lock-model",
+                "--reasoning-effort",
+                "high",
+                "--lock-effort",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(pol_out["saved_policy"]["mode"], "manual")
+        self.assertEqual(pol_out["saved_policy"]["default_model"], "gpt-6.2-sol")
+        self.assertTrue(pol_out["saved_policy"]["locked"])
+        self.assertTrue(pol_out["saved_policy"]["effort_locked"])
+
+        repo = _create_python_repo(self.tmp_path / "disc_repo")
+        # Planner tries to override locked model, effort, or mode -> rejected!
+        with self.assertRaises(InvalidModelError):
+            self.orch.init_task(name="Override model", repo_path=repo, model="gpt-6-luna")
+        with self.assertRaises(InvalidModelError):
+            self.orch.init_task(name="Override effort", repo_path=repo, reasoning_effort="low")
+        with self.assertRaises(InvalidModelError):
+            self.orch.init_task(name="Override mode", repo_path=repo, model_mode="auto")
+
+        # Valid task A freezes locked manual policy
+        t_a = self.orch.init_task(name="Task A", repo_path=repo, complexity="low")
+        tid_a = t_a["task"]["task_id"]
+        self.assertEqual(t_a["state"]["model_policy"]["mode"], "manual")
+        self.assertEqual(t_a["state"]["model_policy"]["current_model"], "gpt-6.2-sol")
+        self.assertEqual(t_a["state"]["model_policy"]["current_reasoning_effort"], "high")
+        self.assertTrue(t_a["state"]["model_policy"]["locked"])
+        self.assertTrue(t_a["state"]["model_policy"]["effort_locked"])
+
+        # 4. Global policy change affects ONLY newly created Task B, never Task A
+        self.orch.update_model_policy(
+            mode="manual",
+            default_model="gpt-6-astra",
+            locked=True,
+            reasoning_effort="low",
+            effort_locked=True,
+        )
+        t_b = self.orch.init_task(name="Task B", repo_path=repo, complexity="high")
+        self.assertEqual(t_b["state"]["model_policy"]["current_model"], "gpt-6-astra")
+        self.assertEqual(t_b["state"]["model_policy"]["current_reasoning_effort"], "low")
+        state_a_after = self.orch.store.load_state(tid_a)
+        self.assertEqual(state_a_after["model_policy"]["current_model"], "gpt-6.2-sol")
+        self.assertEqual(state_a_after["model_policy"]["current_reasoning_effort"], "high")
+
+        # 5. Delisted locked model -> never silently substituted; surfaces warning and fails loudly at init_task
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "ok"
+        os.environ["MOCK_CODEX_MODELS_JSON"] = json.dumps(
+            [
+                {
+                    "id": "gpt-6-luna",
+                    "displayName": "GPT-6 Luna",
+                    "isDefault": True,
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low"},
+                        {"reasoningEffort": "medium"},
+                        {"reasoningEffort": "high"},
+                    ],
+                }
+            ]
+        )
+        ref_delisted = self.orch.list_models(refresh=True)
+        self.assertTrue(ref_delisted["health"]["locked_model_missing"])
+        self.assertTrue(any("gpt-6-astra" in w for w in ref_delisted["health"]["warnings"]))
+        with self.assertRaises(InvalidModelError):
+            self.orch.init_task(name="Delisted task", repo_path=repo)
+
+        # 6. App-server failure falls back to local models_cache.json; double failure retains stale catalog with stale_error
+        os.environ.pop("MOCK_CODEX_MODELS_JSON", None)
+        fake_codex_home = self.tmp_path / "fake_personal_codex"
+        fake_codex_home.mkdir()
+        (fake_codex_home / "models_cache.json").write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "slug": "gpt-6-cached",
+                            "display_name": "GPT-6 Cached",
+                            "visibility": "list",
+                            "default_reasoning_level": "medium",
+                            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "max"}],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "rpc_error"
+        orig_codex_home = os.environ.get("CODEX_HOME")
+        try:
+            os.environ["CODEX_HOME"] = str(fake_codex_home)
+            fb = self.orch.list_models(refresh=True)
+            self.assertEqual(fb["catalog_source"], "local_cache")
+            self.assertEqual(fb["catalog_status"], "fallback")
+            self.assertEqual([m["id"] for m in fb["models"]], ["gpt-6-cached"])
+            self.assertEqual(fb["models"][0]["supported_efforts"], ["low", "medium"])
+
+            # Remove local cache too -> double failure retains previous catalog with stale_error
+            (fake_codex_home / "models_cache.json").unlink()
+            os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "crash"
+            stale = self.orch.list_models(refresh=True)
+            self.assertEqual(stale["catalog_status"], "stale_error")
+            self.assertEqual([m["id"] for m in stale["models"]], ["gpt-6-cached"])
+            self.assertTrue(bool(stale["catalog_last_error"]))
+        finally:
+            if orig_codex_home is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = orig_codex_home
+
+        # 7. Switch back to Auto, refresh ok, then verify explicit model+effort at init switches THAT task to manual while global stays auto
+        os.environ["MOCK_CODEX_APP_SERVER_SCENARIO"] = "ok"
+        self.orch.list_models(refresh=True)
+        self.orch.update_model_policy(mode="auto", locked=False, effort_locked=False)
+        t_manual = self.orch.init_task(
+            name="Explicit /codex-dev model",
+            repo_path=repo,
+            model="gpt-6.2-sol",
+            reasoning_effort="xhigh",
+            lock_model=True,
+            lock_effort=True,
+        )
+        self.assertEqual(t_manual["state"]["model_policy"]["mode"], "manual")
+        self.assertEqual(t_manual["state"]["model_policy"]["current_model"], "gpt-6.2-sol")
+        self.assertEqual(t_manual["state"]["model_policy"]["current_reasoning_effort"], "xhigh")
+        self.assertTrue(t_manual["state"]["model_policy"]["locked"])
+        self.assertTrue(t_manual["state"]["model_policy"]["effort_locked"])
+        # Global config remains auto for subsequent tasks
+        t_auto = self.orch.init_task(name="Default Auto task", repo_path=repo, complexity="low")
+        self.assertEqual(t_auto["state"]["model_policy"]["mode"], "auto")
+        self.assertFalse(t_auto["state"]["model_policy"]["locked"])
 
 
 if __name__ == "__main__":

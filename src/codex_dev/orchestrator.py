@@ -41,8 +41,8 @@ from .config import (
     ensure_default_global_config,
     get_codex_dev_home,
     load_config,
-    read_local_codex_hints,
     resolve_codex_timeouts,
+    update_global_model_policy_file,
     validate_sandbox_mode,
 )
 from .contract import (
@@ -50,6 +50,7 @@ from .contract import (
     save_immutable_contract,
     verify_contract_integrity,
 )
+from .model_discovery import load_or_discover_model_catalog
 from .models import (
     ALLOWED_EFFORTS,
     DISALLOWED_EFFORTS,
@@ -59,11 +60,14 @@ from .models import (
     EXECUTION_MODE_REVIEW_REPAIR,
     EXECUTION_MODE_VERIFY_REPAIR,
     InvalidModelError,
+    get_authorized_models,
     make_model_history_entry,
     promote_policy_for_plan_scope,
     resolve_task_model_policy,
     select_execution_plan,
     select_model_for_round,
+    summarize_model_policy_state,
+    validate_global_model_policy_update,
 )
 from .result_schema import cross_check_builder_result_with_diff
 from .state import (
@@ -477,13 +481,29 @@ class Orchestrator:
             raise FileNotFoundError("No active task found. Specify --task-id or initialize a new task.")
         return active
 
-    def list_models(self, repo_path: Path | None = None) -> dict[str, Any]:
+    def list_models(
+        self,
+        repo_path: Path | None = None,
+        *,
+        refresh: bool = False,
+        allow_auto_refresh: bool = True,
+    ) -> dict[str, Any]:
         cfg = load_config(repo_path=repo_path, home_dir=self.home_dir)
-        hints = read_local_codex_hints()
+        catalog = load_or_discover_model_catalog(
+            self.home_dir, cfg, force_refresh=refresh, allow_auto_refresh=allow_auto_refresh
+        )
+        models = list(catalog.get("models") or [])
         policy = cfg.get("model_policy") or {}
+        summary = summarize_model_policy_state(cfg, catalog)
         return {
             "config_home": str(self.home_dir),
-            "authorized_models": policy.get("authorized_models") or [],
+            "catalog_source": catalog.get("source", "none"),
+            "catalog_status": catalog.get("status", "empty"),
+            "catalog_fetched_at": catalog.get("fetched_at"),
+            "catalog_stale": bool(catalog.get("stale_catalog", False)),
+            "catalog_last_error": catalog.get("last_error"),
+            "models": models,
+            "authorized_models": get_authorized_models(cfg, catalog_models=models),
             "default_model": policy.get("default_model"),
             "mode": policy.get("mode", "auto"),
             "locked": bool(policy.get("locked", False)),
@@ -495,12 +515,37 @@ class Orchestrator:
             "effort_by_complexity": policy.get("effort_by_complexity") or {},
             "effort_escalation_order": policy.get("effort_escalation_order") or list(ALLOWED_EFFORTS),
             "max_auto_effort": policy.get("max_auto_effort", "xhigh"),
+            "auto_preview": summary["auto_preview"],
+            "health": summary["health"],
             "allowed_efforts": list(ALLOWED_EFFORTS),
             "disallowed_efforts": sorted(DISALLOWED_EFFORTS),
             "reviewer": cfg.get("reviewer") or {},
-            "local_codex_default": hints.get("default_model"),
-            "local_codex_cached_models": hints.get("cached_models") or [],
         }
+
+    def update_model_policy(
+        self,
+        *,
+        mode: str,
+        default_model: str | None = None,
+        locked: bool | None = None,
+        reasoning_effort: str | None = None,
+        effort_locked: bool | None = None,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Validate and atomically persist global Builder `model_policy` for newly created tasks."""
+        cfg = load_config(home_dir=self.home_dir)
+        catalog = load_or_discover_model_catalog(self.home_dir, cfg, force_refresh=refresh, allow_auto_refresh=True)
+        updates = validate_global_model_policy_update(
+            cfg,
+            list(catalog.get("models") or []),
+            mode=mode,
+            default_model=default_model,
+            locked=locked,
+            reasoning_effort=reasoning_effort,
+            effort_locked=effort_locked,
+        )
+        saved_policy = update_global_model_policy_file(self.home_dir, updates)
+        return {"ok": True, "saved_policy": saved_policy, **self.list_models(allow_auto_refresh=False)}
 
     def _sync_diff_stats(self, state: dict[str, Any], worktree_path: Path, base_commit: str) -> dict[str, Any] | None:
         try:
@@ -630,9 +675,9 @@ class Orchestrator:
         repo_root = Path(repo_info["repo_root"])
         cfg = load_config(repo_path=repo_root, home_dir=self.home_dir)
         parsed_verify_env = parse_env_assignments(verify_env)
-        hints = read_local_codex_hints()
+        catalog = load_or_discover_model_catalog(self.home_dir, cfg, allow_auto_refresh=True)
 
-        # Validate model & effort policy BEFORE creating worktree so invalid models/efforts fail cleanly
+        # Validate model & effort policy BEFORE creating worktree so invalid/locked overrides fail cleanly
         task_model_policy = resolve_task_model_policy(
             cfg,
             mode=model_mode,
@@ -641,7 +686,7 @@ class Orchestrator:
             complexity=complexity,
             reasoning_effort=reasoning_effort,
             lock_effort=lock_effort,
-            cached_models=hints.get("cached_models") or None,
+            cached_models=list(catalog.get("models") or []) or None,
         )
 
         tid = task_id or generate_task_id()
@@ -896,12 +941,12 @@ class Orchestrator:
                 state["next_execution_mode"] = EXECUTION_MODE_BUILD
 
             cfg = load_config(repo_path=Path(meta["repo_path"]), home_dir=self.home_dir)
-            hints = read_local_codex_hints()
+            catalog = load_or_discover_model_catalog(self.home_dir, cfg, allow_auto_refresh=False)
             promotion = promote_policy_for_plan_scope(
                 state["model_policy"],
                 cfg,
                 contract,
-                cached_models=hints.get("cached_models") or None,
+                cached_models=list(catalog.get("models") or []) or None,
             )
 
             self.store.transition(
@@ -1135,7 +1180,7 @@ class Orchestrator:
             meta = self.store.load_task_meta(tid)
             state = self.store.load_state(tid)
             cfg = load_config(repo_path=Path(meta["repo_path"]), home_dir=self.home_dir)
-            hints = read_local_codex_hints()
+            discovered_models = list(load_or_discover_model_catalog(self.home_dir, cfg, allow_auto_refresh=False).get("models") or [])
             worktree_path = Path(meta["worktree_path"])
 
             # 1. Verify immutable plan contract before anything else
@@ -1292,7 +1337,7 @@ class Orchestrator:
                     override_model=override_model,
                     override_effort=override_effort,
                     explicit_escalate=escalate_model,
-                    cached_models=hints.get("cached_models") or None,
+                    cached_models=discovered_models or None,
                 )
             except InvalidModelError as exc:
                 self.store.transition(
@@ -3564,12 +3609,12 @@ class Orchestrator:
             state["next_retry_kind"] = None
 
             cfg = load_config(repo_path=Path(meta["repo_path"]), home_dir=self.home_dir)
-            hints = read_local_codex_hints()
+            catalog = load_or_discover_model_catalog(self.home_dir, cfg, allow_auto_refresh=False)
             promotion = promote_policy_for_plan_scope(
                 state["model_policy"],
                 cfg,
                 contract,
-                cached_models=hints.get("cached_models") or None,
+                cached_models=list(catalog.get("models") or []) or None,
             )
 
             self.store.append_execution_log(
@@ -3795,4 +3840,10 @@ class Orchestrator:
         )
 
     def ensure_config(self, overwrite: bool = False) -> Path:
-        return ensure_default_global_config(home_dir=self.home_dir, overwrite=overwrite)
+        cfg = load_config(home_dir=self.home_dir)
+        catalog = load_or_discover_model_catalog(self.home_dir, cfg, allow_auto_refresh=True)
+        return ensure_default_global_config(
+            home_dir=self.home_dir,
+            overwrite=overwrite,
+            discovered_models=list(catalog.get("models") or []) or None,
+        )

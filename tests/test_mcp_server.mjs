@@ -3,27 +3,45 @@
  * End-to-end stdio JSON-RPC test for the Codex Dev Monitor MCP App server.
  * Verifies:
  *  - initialize handshake
- *  - tools/list (strictly read-only annotations, aux_pane + global entrypoints, zero mutation tools)
+ *  - tools/list (exact 4 minimal-privilege tools, aux_pane + global entrypoints, zero execution/git/sandbox tools)
  *  - resources/read (`ui://codex-dev/monitor.html`, MIME `text/html;profile=mcp-app`)
- *  - tools/call (`open_monitor` and `get_monitor_snapshot`) against real orchestrator task state
+ *  - Initial Page default on `open_monitor({})` + explicit task inspection on `open_monitor({ task_id })`
+ *  - `refresh_model_catalog` & `update_builder_model_policy` (persistence, running-task isolation, strict validation)
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, "..");
 const serverPath = process.argv[2]
   ? resolve(process.argv[2])
   : resolve(__dirname, "../mcp-app/dist/server.mjs");
 
-// Create temporary CODEX_DEV_HOME with a realistic task snapshot
+// Create temporary CODEX_DEV_HOME with mock codex config and a realistic task snapshot
 const tempHome = mkdtempSync(join(tmpdir(), "codex-dev-mcp-test-"));
 const taskId = "cd-20261122-mcp01";
 const taskDir = join(tempHome, "tasks", taskId);
 mkdirSync(taskDir, { recursive: true });
+
+writeFileSync(
+  join(tempHome, "config.json"),
+  JSON.stringify({
+    version: 1,
+    codex_binary: `python3 ${resolve(__dirname, "mock_codex.py")}`,
+    sandbox_mode: "workspace-write",
+    model_policy: {
+      mode: "auto",
+      locked: false,
+      default_model: "gpt-6-luna",
+      reasoning_effort: "medium",
+      effort_locked: false,
+    },
+  }),
+);
 
 writeFileSync(
   join(tempHome, "active_task.json"),
@@ -102,7 +120,13 @@ writeFileSync(
 );
 
 const child = spawn(process.execPath, [serverPath], {
-  env: { ...process.env, CODEX_DEV_HOME: tempHome },
+  env: {
+    ...process.env,
+    CODEX_DEV_HOME: tempHome,
+    CODEX_DEV_CLI_BIN: "python3 -m codex_dev.cli",
+    CODEX_DEV_DISABLE_AUTO_DISCOVERY: "1",
+    PYTHONPATH: join(repoRoot, "src"),
+  },
   stdio: ["pipe", "pipe", "pipe"],
 });
 
@@ -159,35 +183,47 @@ try {
 
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
 
-  // 2. Verify tools/list is strictly read-only & declares aux_pane entrypoint
+  // 2. Verify tools/list exposes exact 4 minimal-privilege tools (no exec/git/sandbox tools)
   const toolsResp = await rpc(2, "tools/list", {});
   const tools = toolsResp.result?.tools || [];
-  assert.equal(tools.length, 2, `Expected exactly 2 read-only tools, got ${tools.length}`);
+  const toolNames = tools.map((t) => t.name).sort();
+  assert.deepEqual(
+    toolNames,
+    ["get_monitor_snapshot", "open_monitor", "refresh_model_catalog", "update_builder_model_policy"],
+    `Unexpected tools list: ${toolNames.join(", ")}`,
+  );
   for (const t of tools) {
-    assert.equal(t.annotations?.readOnlyHint, true, `Tool ${t.name} must be readOnlyHint=true`);
     assert.equal(t.annotations?.destructiveHint, false, `Tool ${t.name} must be destructiveHint=false`);
   }
   const openTool = tools.find((t) => t.name === "open_monitor");
-  assert.ok(openTool, "open_monitor tool missing");
+  assert.equal(openTool.annotations?.readOnlyHint, true);
   assert.equal(openTool._meta?.ui?.resourceUri, "ui://codex-dev/monitor.html");
   const entrypoints = openTool._meta?.["com.google.antigravity/ui"]?.entrypoints || [];
-  assert.ok(
-    entrypoints.some((e) => e.type === "aux_pane"),
-    "open_monitor must declare aux_pane entrypoint",
-  );
-  const pollTool = tools.find((t) => t.name === "get_monitor_snapshot");
-  assert.ok(pollTool, "get_monitor_snapshot tool missing");
-  assert.deepEqual(pollTool._meta?.ui?.visibility, ["app"]);
+  assert.ok(entrypoints.some((e) => e.type === "aux_pane"), "open_monitor must declare aux_pane entrypoint");
+
+  for (const appOnly of ["get_monitor_snapshot", "refresh_model_catalog", "update_builder_model_policy"]) {
+    const t = tools.find((x) => x.name === appOnly);
+    assert.deepEqual(t._meta?.ui?.visibility, ["app"], `${appOnly} must be app-only`);
+  }
+  assert.equal(tools.find((t) => t.name === "get_monitor_snapshot").annotations?.readOnlyHint, true);
 
   // 3. Verify resources/read serves bundled single-file HTML with mcp-app MIME type
   const resResp = await rpc(3, "resources/read", { uri: "ui://codex-dev/monitor.html" });
   const content = resResp.result?.contents?.[0];
   assert.equal(content?.mimeType, "text/html;profile=mcp-app");
   assert.ok(content?.text?.includes("CODEX DEV"), "Monitor HTML missing expected markup");
-  assert.ok(!content?.text?.includes("<button"), "Read-only monitor UI must not contain control buttons");
+  assert.ok(content?.text?.includes("model-config-panel"), "Monitor HTML missing Builder model config panel");
 
-  // 4. Verify tools/call reads live orchestrator state accurately
-  const openCall = await rpc(4, "tools/call", { name: "open_monitor", arguments: {} });
+  // 4. Verify open_monitor({}) opens Initial Page by default (even when tasks exist)
+  const homeCall = await rpc(4, "tools/call", { name: "open_monitor", arguments: {} });
+  const homeSc = homeCall.result?.structuredContent;
+  assert.equal(homeSc?.selected_task_id, null, "open_monitor without task_id must default to Initial Page");
+  assert.equal(homeSc?.state, null);
+  assert.equal(homeSc?.tasks?.length, 1);
+  assert.equal(homeSc?.model_config?.policy?.mode, "auto");
+
+  // 5. Verify open_monitor({ task_id }) opens the requested task cleanly
+  const openCall = await rpc(5, "tools/call", { name: "open_monitor", arguments: { task_id: taskId } });
   const sc = openCall.result?.structuredContent;
   assert.equal(sc?.selected_task_id, taskId);
   assert.equal(sc?.state?.status, "REVIEWING");
@@ -198,10 +234,58 @@ try {
   const summaryText = openCall.result?.content?.[0]?.text || "";
   assert.ok(summaryText.includes("2 skipped"), `Expected plain-text summary to mention skipped tests, got: ${summaryText}`);
 
-  const pollCall = await rpc(5, "tools/call", { name: "get_monitor_snapshot", arguments: { task_id: taskId } });
+  const pollCall = await rpc(6, "tools/call", { name: "get_monitor_snapshot", arguments: { task_id: taskId } });
   assert.equal(pollCall.result?.structuredContent?.events?.length, 1);
 
-  // 5. Verify tail-only reading on large (>300KB) events.jsonl & bounded task listing (>30 tasks)
+  // 6. Verify refresh_model_catalog discovers models via isolated app-server
+  const refCall = await rpc(7, "tools/call", { name: "refresh_model_catalog", arguments: {} });
+  assert.ok(!refCall.result?.isError, `refresh_model_catalog failed: ${JSON.stringify(refCall.result)}`);
+  const refMc = refCall.result?.structuredContent?.model_config;
+  assert.equal(refMc?.catalog_source, "app_server");
+  assert.ok(refMc?.models?.some((m) => m.id === "gpt-6.2-sol"));
+
+  // 7. Verify update_builder_model_policy persists config without touching running task, and rejects invalid/privileged fields
+  const updCall = await rpc(8, "tools/call", {
+    name: "update_builder_model_policy",
+    arguments: {
+      mode: "manual",
+      default_model: "gpt-6.2-sol",
+      locked: true,
+      reasoning_effort: "high",
+      effort_locked: true,
+    },
+  });
+  assert.ok(!updCall.result?.isError, `update_builder_model_policy failed: ${JSON.stringify(updCall.result)}`);
+  const persistedCfg = JSON.parse(readFileSync(join(tempHome, "config.json"), "utf-8"));
+  assert.equal(persistedCfg.model_policy.mode, "manual");
+  assert.equal(persistedCfg.model_policy.default_model, "gpt-6.2-sol");
+  assert.equal(persistedCfg.model_policy.locked, true);
+  assert.equal(persistedCfg.model_policy.reasoning_effort, "high");
+  assert.equal(persistedCfg.model_policy.effort_locked, true);
+  // Running task state.json must remain untouched
+  const runningState = JSON.parse(readFileSync(join(taskDir, "state.json"), "utf-8"));
+  assert.equal(runningState.model_policy.current_model, "gpt-6-luna");
+
+  // Disallowed extra field (sandbox_mode) rejected by strict schema
+  const badField = await rpc(9, "tools/call", {
+    name: "update_builder_model_policy",
+    arguments: { mode: "auto", sandbox_mode: "danger-full-access" },
+  });
+  assert.ok(badField.error || badField.result?.isError, "sandbox_mode injection must be rejected");
+  // Disallowed effort ("max") rejected
+  const badEffort = await rpc(10, "tools/call", {
+    name: "update_builder_model_policy",
+    arguments: { mode: "manual", default_model: "gpt-6.2-sol", reasoning_effort: "max" },
+  });
+  assert.ok(badEffort.error || badEffort.result?.isError, "max effort must be rejected");
+  // Unknown model ID rejected
+  const badModel = await rpc(11, "tools/call", {
+    name: "update_builder_model_policy",
+    arguments: { mode: "manual", default_model: "unknown-model-999", reasoning_effort: "medium" },
+  });
+  assert.ok(badModel.error || badModel.result?.isError, "unknown model ID must be rejected");
+
+  // 8. Verify tail-only reading on large (>300KB) events.jsonl & bounded task listing (>30 tasks)
   const bigLines = [];
   for (let i = 1; i <= 1800; i++) {
     bigLines.push(
@@ -233,7 +317,7 @@ try {
     );
   }
   const t0 = Date.now();
-  const bigCall = await rpc(6, "tools/call", { name: "get_monitor_snapshot", arguments: { task_id: taskId, events_limit: 25 } });
+  const bigCall = await rpc(12, "tools/call", { name: "get_monitor_snapshot", arguments: { task_id: taskId, events_limit: 25 } });
   const elapsedMs = Date.now() - t0;
   const bigSc = bigCall.result?.structuredContent;
   assert.equal(bigSc?.events?.length, 25);

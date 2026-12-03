@@ -50,6 +50,10 @@
     "incremental": true
   },
   "repo_overrides": {},
+  "model_discovery": {
+    "ttl_sec": 21600,
+    "timeout_sec": 15
+  },
   "model_policy": {
     "mode": "auto",
     "locked": false,

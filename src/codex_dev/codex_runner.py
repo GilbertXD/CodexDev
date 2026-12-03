@@ -103,15 +103,18 @@ def prepare_isolated_codex_home(
     source_codex_home: Path | None = None,
     *,
     task_id: str | None = None,
+    subdir: str | None = None,
+    seed_models_cache: bool = True,
 ) -> Path:
     """Provision a clean, plugin/skill-free CODEX_HOME (per-task when task_id is given).
 
-    Symlinks auth.json read-only, seeds a fresh local copy of models_cache.json
+    Symlinks auth.json read-only, optionally seeds a fresh local copy of models_cache.json
     (never modifying ~/.codex), and writes a minimal config.toml with no third-party
     plugins, skills, MCP servers, AGENTS.md, or desktop notify hooks.
-    Per-task isolation ensures persisted resumable sessions never leak across tasks.
     """
-    if task_id:
+    if subdir:
+        isolated_dir = (codex_dev_home / subdir).resolve()
+    elif task_id:
         isolated_dir = (codex_dev_home / "tasks" / task_id / "codex_home").resolve()
     else:
         isolated_dir = (codex_dev_home / "codex_home").resolve()
@@ -124,16 +127,18 @@ def prepare_isolated_codex_home(
     src_home = (source_codex_home or get_codex_home()).resolve()
     if src_home != isolated_dir:
         _sync_symlink(isolated_dir / "auth.json", src_home / "auth.json")
-        _seed_fresh_models_cache(src_home / "models_cache.json", isolated_dir / "models_cache.json")
+        if seed_models_cache:
+            _seed_fresh_models_cache(src_home / "models_cache.json", isolated_dir / "models_cache.json")
 
+    discovery_line = "api_key_model_discovery = false\n" if seed_models_cache else ""
     minimal_toml = (
-        "# Managed by codex-dev (strict Builder isolation). Do not place personal plugins/skills here.\n"
+        "# Managed by codex-dev (strict isolation). Do not place personal plugins/skills here.\n"
         'approval_policy = "never"\n'
         "check_for_update_on_startup = false\n"
         "notify = []\n"
         "\n"
         "[features]\n"
-        "api_key_model_discovery = false\n"
+        f"{discovery_line}"
         "plugins = false\n"
         "apps = false\n"
         "hooks = false\n"

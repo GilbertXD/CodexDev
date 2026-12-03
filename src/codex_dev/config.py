@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import fcntl
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +87,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "incremental": True,
     },
     "repo_overrides": {},
+    "model_discovery": {"ttl_sec": 21600, "timeout_sec": 15},
     "model_policy": {
         "mode": "auto",
         "locked": False,
@@ -342,8 +346,9 @@ def ensure_default_global_config(
     home_dir: Path | None = None,
     codex_home: Path | None = None,
     overwrite: bool = False,
+    discovered_models: list[dict[str, Any]] | None = None,
 ) -> Path:
-    """Create ~/.codex-dev/config.json seeded from verified local Codex models if absent."""
+    """Create ~/.codex-dev/config.json seeded from discovered models (or local Codex hints) if absent."""
     home = home_dir or get_codex_dev_home()
     home.mkdir(parents=True, exist_ok=True)
     cfg_path = home / "config.json"
@@ -352,8 +357,13 @@ def ensure_default_global_config(
 
     cfg = copy.deepcopy(DEFAULT_CONFIG)
     hints = read_local_codex_hints(codex_home)
-    slugs = [m["slug"] for m in hints["cached_models"]]
-    default_model = hints["default_model"]
+    catalog = discovered_models or hints["cached_models"]
+    slugs = [str(m.get("id") or m.get("slug") or "").strip() for m in catalog if isinstance(m, dict)]
+    slugs = [s for s in slugs if s]
+    default_model = next(
+        (str(m.get("id") or m.get("slug") or "").strip() for m in catalog if isinstance(m, dict) and m.get("is_default")),
+        None,
+    ) or hints["default_model"]
 
     if default_model and default_model not in slugs:
         slugs.append(default_model)
@@ -361,21 +371,10 @@ def ensure_default_global_config(
     if slugs:
         cfg["model_policy"]["authorized_models"] = slugs
         chosen_default = default_model if default_model in slugs else slugs[0]
+        high_model = slugs[1] if (len(slugs) > 1 and slugs[0] == chosen_default) else slugs[0]
         cfg["model_policy"]["default_model"] = chosen_default
-        # Pick conservative verified low/medium/high defaults from the verified list only.
-        low_model = chosen_default
-        med_model = chosen_default
-        high_model = slugs[0]
-        cfg["model_policy"]["complexity_routing"] = {
-            "low": low_model,
-            "medium": med_model,
-            "high": high_model,
-        }
-        # Escalation order: default first, then top visible verified model if distinct
-        esc: list[str] = [chosen_default]
-        if high_model not in esc:
-            esc.append(high_model)
-        cfg["model_policy"]["escalation_order"] = esc
+        cfg["model_policy"]["complexity_routing"] = {"low": chosen_default, "medium": chosen_default, "high": high_model}
+        cfg["model_policy"]["escalation_order"] = list(dict.fromkeys([chosen_default, high_model]))
 
     if hints["default_effort"]:
         raw_effort = str(hints["default_effort"]).strip().lower()
@@ -386,7 +385,7 @@ def ensure_default_global_config(
     if hints.get("codex_cli_path"):
         cfg["codex_binary"] = hints["codex_cli_path"]
 
-    tmp_path = home / f".config.json.tmp.{os.getpid()}"
+    tmp_path = home / f".config.json.tmp.{os.getpid()}.{secrets.token_hex(4)}"
     with tmp_path.open("w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
@@ -394,3 +393,62 @@ def ensure_default_global_config(
         os.fsync(fh.fileno())
     os.replace(tmp_path, cfg_path)
     return cfg_path
+
+
+ALLOWED_MODEL_POLICY_UPDATE_KEYS = frozenset(
+    {
+        "mode",
+        "default_model",
+        "locked",
+        "allow_escalation",
+        "reasoning_effort",
+        "effort_locked",
+        "authorized_models",
+        "complexity_routing",
+        "escalation_order",
+    }
+)
+
+
+def update_global_model_policy_file(home_dir: Path, policy_updates: dict[str, Any]) -> dict[str, Any]:
+    """Atomically update ONLY allowed `model_policy` fields in `~/.codex-dev/config.json`."""
+    bad = sorted(k for k in policy_updates if k not in ALLOWED_MODEL_POLICY_UPDATE_KEYS)
+    if bad:
+        raise ValueError(f"Disallowed model_policy key(s): {', '.join(bad)}")
+
+    home = home_dir.expanduser().resolve()
+    home.mkdir(parents=True, exist_ok=True)
+    cfg_path = home / "config.json"
+    with (home / ".config.lock").open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            cfg = (
+                json.loads(cfg_path.read_text(encoding="utf-8"))
+                if cfg_path.is_file()
+                else copy.deepcopy(DEFAULT_CONFIG)
+            )
+            if not isinstance(cfg, dict):
+                cfg = copy.deepcopy(DEFAULT_CONFIG)
+            merged = copy.deepcopy(DEFAULT_CONFIG["model_policy"])
+            if isinstance(cfg.get("model_policy"), dict):
+                merged.update(cfg["model_policy"])
+            merged.update(copy.deepcopy(policy_updates))
+            cfg["model_policy"] = merged
+            cfg["sandbox_mode"] = validate_sandbox_mode(cfg.get("sandbox_mode", ENFORCED_SANDBOX_MODE))
+
+            tmp = home / f".config.json.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+            try:
+                with tmp.open("w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh, indent=2, ensure_ascii=False)
+                    fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, cfg_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    tmp.unlink()
+                raise
+            return merged
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)

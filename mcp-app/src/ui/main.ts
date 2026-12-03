@@ -68,6 +68,33 @@ interface CheckpointItem {
   created_at?: string;
 }
 
+interface DiscoveredModelItem {
+  id: string;
+  display_name: string;
+  is_default?: boolean;
+  default_reasoning_effort: string;
+  supported_efforts: string[];
+}
+
+interface ModelConfigSnapshot {
+  catalog_source: string;
+  catalog_status: string;
+  fetched_at: string | null;
+  stale_catalog: boolean;
+  last_error: string | null;
+  models: DiscoveredModelItem[];
+  policy: {
+    mode: "auto" | "manual";
+    default_model: string | null;
+    locked: boolean;
+    reasoning_effort: string;
+    effort_locked: boolean;
+  };
+  auto_preview: Record<"low" | "medium" | "high", { model: string | null; effort: string }>;
+  warnings: string[];
+  locked_model_missing: boolean;
+}
+
 interface MonitorSnapshot {
   source_home?: string;
   fetched_at?: string;
@@ -78,15 +105,18 @@ interface MonitorSnapshot {
   state?: Record<string, unknown> | null;
   events?: EventItem[];
   verification?: Record<string, unknown> | null;
+  result?: Record<string, unknown> | null;
   reviews?: ReviewItem[];
   checkpoints?: CheckpointItem[];
   plan_challenge?: Record<string, unknown> | null;
+  model_config?: ModelConfigSnapshot;
   revision?: string;
 }
 
 const ACTIVE_STATES = new Set(["CREATED", "PLANNED", "EXECUTING", "VERIFYING", "REVIEWING", "REVISING"]);
 
 const contentEl = document.getElementById("content") as HTMLElement;
+const modelConfigEl = document.getElementById("model-config-panel") as HTMLElement;
 const selectorEl = document.getElementById("task-selector") as HTMLSelectElement;
 const syncPillEl = document.getElementById("sync-indicator") as HTMLElement;
 const syncLabelEl = document.getElementById("sync-label") as HTMLElement;
@@ -100,6 +130,10 @@ let lastPhaseStatuses: Record<string, string> = {};
 let pollTimer: number | null = null;
 let pollInFlight = false;
 let connected = false;
+let mcBusy = false;
+let mcError: string | null = null;
+let mcNote: string | null = null;
+let lastMcKey = "";
 
 const app = new App({ name: "Codex Dev Monitor", version: "1.0.0" });
 
@@ -203,25 +237,344 @@ function updateSyncIndicator(stateStr: string | null): void {
 
 function updateTaskSelector(snapshot: MonitorSnapshot): void {
   const tasks = snapshot.tasks || [];
-  if (tasks.length <= 1) {
+  if (tasks.length === 0) {
     selectorEl.classList.add("hidden");
     return;
   }
   selectorEl.classList.remove("hidden");
   const selected = snapshot.selected_task_id || "";
   const existingKeys = Array.from(selectorEl.options).map((o) => `${o.value}:${o.textContent}`).join("|");
-  const nextKeys = tasks.map((t) => `${t.task_id}:${t.name} (${t.status})`).join("|");
+  const nextKeys = [
+    `:Home (Initial)`,
+    ...tasks.map((t) => `${t.task_id}:${t.name} · ${t.repo_name} (${t.status})`),
+  ].join("|");
   if (existingKeys !== nextKeys) {
-    selectorEl.innerHTML = tasks
-      .map(
+    const opts = [
+      `<option value=""${selected === "" ? " selected" : ""}>Home (Initial)</option>`,
+      ...tasks.map(
         (t) =>
-          `<option value="${esc(t.task_id)}"${t.task_id === selected ? " selected" : ""}>${esc(t.name)} (${esc(t.status)})</option>`,
-      )
-      .join("");
-  } else if (selectorEl.value !== selected && selected) {
+          `<option value="${esc(t.task_id)}"${t.task_id === selected ? " selected" : ""}>${esc(t.name)} · ${esc(t.repo_name)} (${esc(t.status)})</option>`,
+      ),
+    ];
+    selectorEl.innerHTML = opts.join("");
+  } else if (selectorEl.value !== selected) {
     selectorEl.value = selected;
   }
 }
+
+function getSelectedModelItem(mc: ModelConfigSnapshot): DiscoveredModelItem | null {
+  const target = mc.policy.default_model;
+  if (target) {
+    const found = mc.models.find((m) => m.id === target);
+    if (found) return found;
+  }
+  return mc.models.find((m) => m.is_default) || mc.models[0] || null;
+}
+
+function renderModelConfigPanel(
+  mc: ModelConfigSnapshot | undefined,
+  activeTaskPolicy: Record<string, unknown> | null,
+  force = false,
+): void {
+  if (!mc) {
+    modelConfigEl.innerHTML = "";
+    return;
+  }
+  const activeEl = document.activeElement;
+  if (!force && activeEl && modelConfigEl.contains(activeEl) && (activeEl.tagName === "SELECT" || activeEl.tagName === "INPUT")) {
+    return;
+  }
+
+  const taskSig = activeTaskPolicy
+    ? `${String(activeTaskPolicy.mode || "")}|${String(activeTaskPolicy.current_model || "")}|${String(activeTaskPolicy.current_reasoning_effort || activeTaskPolicy.reasoning_effort || "")}|${Boolean(activeTaskPolicy.locked)}|${Boolean(activeTaskPolicy.effort_locked)}`
+    : "";
+  const renderKey = JSON.stringify([mc, taskSig, mcBusy, mcError, mcNote]);
+  if (!force && renderKey === lastMcKey) {
+    return;
+  }
+  lastMcKey = renderKey;
+
+  const pol = mc.policy;
+  const isManual = pol.mode === "manual";
+  const selectedItem = getSelectedModelItem(mc);
+  const effectiveModelId = pol.default_model || selectedItem?.id || "";
+  const modelInCatalog = Boolean(effectiveModelId && mc.models.some((m) => m.id === effectiveModelId));
+  const supportedEfforts =
+    modelInCatalog && selectedItem && selectedItem.supported_efforts.length > 0
+      ? selectedItem.supported_efforts
+      : ["low", "medium", "high", "xhigh"];
+  const effectiveEffort = supportedEfforts.includes(pol.reasoning_effort)
+    ? pol.reasoning_effort
+    : selectedItem?.default_reasoning_effort && supportedEfforts.includes(selectedItem.default_reasoning_effort)
+      ? selectedItem.default_reasoning_effort
+      : supportedEfforts[0] || "medium";
+
+  const srcBadge = mcBusy
+    ? "SYNCING"
+    : mc.catalog_status === "error" || mc.catalog_status === "stale_error"
+      ? "DISCOVERY ERR"
+      : mc.catalog_source === "app_server"
+        ? `${mc.models.length} LIVE`
+        : mc.catalog_source === "local_cache"
+          ? `${mc.models.length} CACHE`
+          : "NO CATALOG";
+
+  const activeTaskLine = activeTaskPolicy
+    ? (() => {
+        const tm = String(activeTaskPolicy.current_model || "—");
+        const tMode = String(activeTaskPolicy.mode || "auto").toUpperCase();
+        const tLocked = Boolean(activeTaskPolicy.locked);
+        const tEff = String(activeTaskPolicy.current_reasoning_effort || activeTaskPolicy.reasoning_effort || "—").toUpperCase();
+        const tEffLocked = Boolean(activeTaskPolicy.effort_locked);
+        return `
+          <div class="mc-active-task">
+            <span class="mc-k">CURRENT TASK</span>
+            <span class="mc-v mono">${esc(tm)} · ${esc(tEff)}${tEffLocked ? " LOCKED" : ""} · ${esc(tMode)}${tLocked ? " LOCKED" : ""}</span>
+          </div>
+        `;
+      })()
+    : "";
+
+  const autoBody = `
+    <div class="mc-auto-grid">
+      ${(["low", "medium", "high"] as const)
+        .map((tier) => {
+          const item = mc.auto_preview[tier];
+          const label = tier === "medium" ? "MED" : tier.toUpperCase();
+          return `
+            <div class="mc-tier">
+              <span class="mc-tier-label">${label}</span>
+              <span class="mc-tier-model mono" title="${esc(item.model || "—")}">${esc(item.model || "—")}</span>
+              <span class="mc-tier-effort mono">${esc((item.effort || tier).toUpperCase())}</span>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+    ${activeTaskLine}
+    <div class="mc-foot">
+      <span>Auto complexity routing &amp; escalation</span>
+      <span class="mono">NEW TASKS ONLY</span>
+    </div>
+  `;
+
+  const modelOptions: string[] = [];
+  if (effectiveModelId && !modelInCatalog) {
+    modelOptions.push(`<option value="${esc(effectiveModelId)}" selected>[UNAVAILABLE] ${esc(effectiveModelId)}</option>`);
+  }
+  for (const m of mc.models) {
+    const label = m.display_name && m.display_name !== m.id ? `${m.id} — ${m.display_name}` : m.id;
+    modelOptions.push(`<option value="${esc(m.id)}"${m.id === effectiveModelId ? " selected" : ""}>${esc(label)}</option>`);
+  }
+  if (modelOptions.length === 0) {
+    modelOptions.push(`<option value="" disabled selected>No models discovered — click Refresh</option>`);
+  }
+
+  const effortOptions = supportedEfforts.map(
+    (e) => `<option value="${esc(e)}"${e === effectiveEffort ? " selected" : ""}>${esc(e.toUpperCase())}</option>`,
+  );
+  if (pol.reasoning_effort && !supportedEfforts.includes(pol.reasoning_effort)) {
+    effortOptions.unshift(
+      `<option value="${esc(pol.reasoning_effort)}" selected>[UNSUPPORTED] ${esc(pol.reasoning_effort.toUpperCase())}</option>`,
+    );
+  }
+
+  const manualBody = `
+    <div class="mc-controls">
+      <label class="mc-field">
+        <span class="mc-field-label">Model</span>
+        <select id="mc-model-select" class="mc-select" ${mcBusy || mc.models.length === 0 ? "disabled" : ""}>
+          ${modelOptions.join("")}
+        </select>
+      </label>
+      <label class="mc-field mc-field-effort">
+        <span class="mc-field-label">Effort</span>
+        <select id="mc-effort-select" class="mc-select" ${mcBusy || !effectiveModelId ? "disabled" : ""}>
+          ${effortOptions.join("")}
+        </select>
+      </label>
+    </div>
+    <div class="mc-locks-row">
+      <label class="mc-check">
+        <input id="mc-lock-model" type="checkbox" ${pol.locked ? "checked" : ""} ${mcBusy ? "disabled" : ""} />
+        <span>Lock model</span>
+      </label>
+      <label class="mc-check">
+        <input id="mc-lock-effort" type="checkbox" ${pol.effort_locked ? "checked" : ""} ${mcBusy ? "disabled" : ""} />
+        <span>Lock effort</span>
+      </label>
+      <span class="mc-scope mono">NEW TASKS ONLY</span>
+    </div>
+  `;
+
+  const notices: string[] = [...(mc.warnings || [])];
+  if (mcError && !notices.includes(mcError)) notices.push(mcError);
+
+  modelConfigEl.innerHTML = `
+    <div class="mc-head">
+      <div class="mc-title-group">
+        <span class="section-title">Builder Model</span>
+        <span class="mc-badge mono${mc.catalog_status === "error" || mc.catalog_status === "stale_error" ? " is-warn" : ""}" title="${esc(mc.fetched_at ? `Updated ${mc.fetched_at}` : "Not yet refreshed")}">${esc(srcBadge)}</span>
+      </div>
+      <div class="mc-actions">
+        <div class="mc-mode-group" role="group" aria-label="Builder model mode">
+          <button type="button" class="mc-mode-btn${!isManual ? " is-active" : ""}" data-mode="auto" ${mcBusy ? "disabled" : ""}>Auto</button>
+          <button type="button" class="mc-mode-btn${isManual ? " is-active" : ""}" data-mode="manual" ${mcBusy ? "disabled" : ""}>Manual</button>
+        </div>
+        <button type="button" id="mc-refresh-btn" class="mc-icon-btn" title="Refresh available models from Codex" ${mcBusy ? "disabled" : ""}>↻</button>
+      </div>
+    </div>
+    ${isManual ? manualBody : autoBody}
+    ${mcNote ? `<div class="mc-note mono">${esc(mcNote)}</div>` : ""}
+    ${notices.length > 0 ? `<div class="mc-warn">${notices.map((w) => `<div>${esc(w)}</div>`).join("")}</div>` : ""}
+  `;
+}
+
+async function persistModelPolicy(payload: Record<string, unknown>): Promise<void> {
+  if (!connected || mcBusy) return;
+  mcBusy = true;
+  mcError = null;
+  mcNote = "Saving…";
+  renderModelConfigPanel(
+    currentSnapshot?.model_config,
+    (currentSnapshot?.state?.model_policy as Record<string, unknown> | undefined) || null,
+    true,
+  );
+  try {
+    const res = await app.callServerTool({
+      name: "update_builder_model_policy",
+      arguments: payload,
+    });
+    const sc = (res as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; model_config?: ModelConfigSnapshot } })
+      ?.structuredContent;
+    if ((res as { isError?: boolean })?.isError || sc?.ok === false) {
+      mcError = sc?.error || "Failed to save Builder model policy.";
+      mcNote = null;
+    } else {
+      mcNote = "Saved · applies to new tasks";
+      if (sc?.model_config && currentSnapshot) {
+        currentSnapshot.model_config = sc.model_config;
+      }
+      lastRevision = "";
+    }
+  } catch (err) {
+    mcError = err instanceof Error ? err.message : String(err);
+    mcNote = null;
+  } finally {
+    mcBusy = false;
+    renderModelConfigPanel(
+      currentSnapshot?.model_config,
+      (currentSnapshot?.state?.model_policy as Record<string, unknown> | undefined) || null,
+      true,
+    );
+    void pollOnce();
+  }
+}
+
+async function refreshModelCatalog(): Promise<void> {
+  if (!connected || mcBusy) return;
+  mcBusy = true;
+  mcError = null;
+  mcNote = "Refreshing models…";
+  renderModelConfigPanel(
+    currentSnapshot?.model_config,
+    (currentSnapshot?.state?.model_policy as Record<string, unknown> | undefined) || null,
+    true,
+  );
+  try {
+    const res = await app.callServerTool({
+      name: "refresh_model_catalog",
+      arguments: {},
+    });
+    const sc = (res as { isError?: boolean; structuredContent?: { ok?: boolean; error?: string; model_config?: ModelConfigSnapshot } })
+      ?.structuredContent;
+    if (sc?.model_config && currentSnapshot) {
+      currentSnapshot.model_config = sc.model_config;
+    }
+    if ((res as { isError?: boolean })?.isError || sc?.ok === false) {
+      mcError = sc?.error || sc?.model_config?.last_error || "Model discovery failed.";
+      mcNote = null;
+    } else {
+      mcNote = `Refreshed ${sc?.model_config?.models.length ?? 0} models`;
+      lastRevision = "";
+    }
+  } catch (err) {
+    mcError = err instanceof Error ? err.message : String(err);
+    mcNote = null;
+  } finally {
+    mcBusy = false;
+    renderModelConfigPanel(
+      currentSnapshot?.model_config,
+      (currentSnapshot?.state?.model_policy as Record<string, unknown> | undefined) || null,
+      true,
+    );
+    void pollOnce();
+  }
+}
+
+modelConfigEl.addEventListener("click", (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target || !currentSnapshot?.model_config) return;
+  const refreshBtn = target.closest("#mc-refresh-btn");
+  if (refreshBtn) {
+    void refreshModelCatalog();
+    return;
+  }
+  const modeBtn = target.closest<HTMLButtonElement>(".mc-mode-btn");
+  if (modeBtn) {
+    const nextMode = modeBtn.dataset.mode === "manual" ? "manual" : "auto";
+    const mc = currentSnapshot.model_config;
+    if (nextMode === mc.policy.mode) return;
+    if (nextMode === "auto") {
+      void persistModelPolicy({ mode: "auto", locked: false, effort_locked: false });
+    } else {
+      const picked = getSelectedModelItem(mc);
+      if (!picked) {
+        mcError = "No discovered models available yet. Click Refresh first.";
+        renderModelConfigPanel(mc, (currentSnapshot.state?.model_policy as Record<string, unknown> | undefined) || null, true);
+        return;
+      }
+      const nextEffort = picked.supported_efforts.includes(mc.policy.reasoning_effort)
+        ? mc.policy.reasoning_effort
+        : picked.default_reasoning_effort || picked.supported_efforts[0] || "medium";
+      void persistModelPolicy({
+        mode: "manual",
+        default_model: picked.id,
+        reasoning_effort: nextEffort,
+        locked: mc.policy.locked,
+        effort_locked: mc.policy.effort_locked,
+      });
+    }
+  }
+});
+
+modelConfigEl.addEventListener("change", (ev) => {
+  const target = ev.target as HTMLInputElement | HTMLSelectElement | null;
+  if (!target || !currentSnapshot?.model_config) return;
+  const mc = currentSnapshot.model_config;
+  const modelSel = modelConfigEl.querySelector<HTMLSelectElement>("#mc-model-select");
+  const effortSel = modelConfigEl.querySelector<HTMLSelectElement>("#mc-effort-select");
+  const lockModelCb = modelConfigEl.querySelector<HTMLInputElement>("#mc-lock-model");
+  const lockEffortCb = modelConfigEl.querySelector<HTMLInputElement>("#mc-lock-effort");
+  const chosenModel = modelSel?.value || mc.policy.default_model || "";
+  if (!chosenModel) return;
+
+  const modelItem = mc.models.find((m) => m.id === chosenModel);
+  let chosenEffort = effortSel?.value || mc.policy.reasoning_effort || "medium";
+  if (target.id === "mc-model-select" && modelItem && !modelItem.supported_efforts.includes(chosenEffort)) {
+    chosenEffort = modelItem.supported_efforts.includes(modelItem.default_reasoning_effort)
+      ? modelItem.default_reasoning_effort
+      : modelItem.supported_efforts[0] || "medium";
+  }
+
+  void persistModelPolicy({
+    mode: "manual",
+    default_model: chosenModel,
+    reasoning_effort: chosenEffort,
+    locked: Boolean(lockModelCb?.checked),
+    effort_locked: Boolean(lockEffortCb?.checked),
+  });
+});
 
 function renderSnapshot(snapshot: MonitorSnapshot): void {
   currentSnapshot = snapshot;
@@ -229,14 +582,22 @@ function renderSnapshot(snapshot: MonitorSnapshot): void {
 
   const state = snapshot.state;
   const task = snapshot.task;
+  const activeTaskPolicy =
+    state && state.model_policy && typeof state.model_policy === "object"
+      ? (state.model_policy as Record<string, unknown>)
+      : null;
+  renderModelConfigPanel(snapshot.model_config, activeTaskPolicy);
 
   if (!state || !task) {
     updateSyncIndicator(null);
+    const taskCount = (snapshot.tasks || []).length;
     contentEl.innerHTML = `
       <div class="empty-state">
         <div class="empty-mark" aria-hidden="true"></div>
-        <p class="empty-title">No active Codex Dev task</p>
-        <p class="empty-sub">Start a workflow using <span class="mono">/codex-dev</span> in Antigravity chat. This panel updates automatically in read-only mode.</p>
+        <p class="empty-title">Ready for a new Codex Dev task</p>
+        <p class="empty-sub">Configure default Builder model above, then run <span class="mono">/codex-dev</span> in chat.${
+          taskCount > 0 ? ` Or select one of ${taskCount} recorded task${taskCount === 1 ? "" : "s"} in the top-right menu.` : ""
+        }</p>
       </div>
     `;
     return;
@@ -782,6 +1143,9 @@ document.addEventListener("visibilitychange", () => {
 app.ontoolresult = (result) => {
   const sc = (result as { structuredContent?: MonitorSnapshot })?.structuredContent;
   if (sc && typeof sc === "object") {
+    if ("selected_task_id" in sc) {
+      userPinnedTaskId = sc.selected_task_id || null;
+    }
     applySnapshotIfChanged(sc);
   }
 };
