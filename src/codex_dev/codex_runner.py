@@ -391,6 +391,7 @@ def _builder_checks_lines(builder_checks: list[str] | None) -> list[str]:
     return [
         "",
         "=== BUILDER CHECKS ===",
+        "Run these minimal sufficient sandbox-safe dev self-checks (local compile, typecheck, focused unit tests) inside the locked sandbox and resolve routine errors BEFORE handoff. Host Verifier independently runs full regression, integration, and integrity acceptance checks.",
         *(f"- `{cmd}`" for cmd in builder_checks),
         "=== END BUILDER CHECKS ===",
     ]
@@ -400,10 +401,12 @@ BUILD_CHECKPOINT_INSTRUCTIONS = (
     "Implement one independently reversible unit at a time, in dependency order. For example, "
     "finish the data layer and its tests before starting the service layer, then the API layer. "
     "Use the units that fit this PLAN. When a unit is complete and implementation remains, "
-    "stop before editing the next unit and return status='build_checkpoint', error_type='none', "
-    "and a short commit summary naming the unit and change. The framework commits the current "
-    "worktree and continues the build. For the final (or only) unit, run the specified Builder "
-    "Checks and return ready_for_verify or completed with a summary naming the final unit."
+    "run relevant sandbox-safe local compile/type/unit self-checks for that unit if feasible, "
+    "resolve routine errors, then stop before editing the next unit and return "
+    "status='build_checkpoint', error_type='none', and a short commit summary naming the unit and change. "
+    "The framework commits the current worktree and continues the build. For the final (or only) unit, "
+    "run the specified Builder Checks inside the sandbox, fix routine compile/type/test errors locally, "
+    "and return ready_for_verify or completed with a summary naming the final unit."
 )
 
 
@@ -434,8 +437,9 @@ def build_build_prompt(
         "3. If you encounter a permission denial or missing dependency/tool that blocks required edits or specified Builder Checks, stop retrying the blocked operation and report it truthfully (`status: \"blocked\"`, `error_type: \"permission_denied\" | \"missing_dependency\" | \"environment_error\"`, with the exact command and error in `error_detail`).",
         "4. If you discover a concrete, substantive defect or impossibility in the PLAN itself (NOT a routine implementation bug), return `status: \"plan_challenge\"`, `error_type: \"plan_defect\"`, and populate `plan_challenge` with specific file/symbol/command evidence so the Planner can evaluate it. Otherwise set `plan_challenge: null`.",
         "5. " + BUILD_CHECKPOINT_INSTRUCTIONS,
-        "6. Do NOT weaken, delete, or skip tests, linters, or type checks, and do NOT run `git commit`, `git push`, `git merge`, or destructive git clean commands (the framework manages checkpoints).",
-        "7. Return your final response strictly conforming to the provided JSON output schema.",
+        "6. Run the specified sandbox-safe Builder Checks locally to catch and fix routine compile, type, lint, and unit-test errors before handoff; do NOT attempt host-only/network-dependent integration commands outside your sandbox boundary.",
+        "7. Do NOT weaken, delete, or skip tests, linters, or type checks, and do NOT run `git commit`, `git push`, `git merge`, or destructive git clean commands (the framework manages checkpoints).",
+        "8. Return your final response strictly conforming to the provided JSON output schema.",
         "",
         f"=== IMMUTABLE PLAN CONTRACT (v{plan_version}) ===",
         plan_text.strip(),

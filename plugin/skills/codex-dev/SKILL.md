@@ -63,16 +63,25 @@ You are the **Architect (Planner)** and **Reviewer**. **Codex CLI** is the **Bui
    - `## Target Files` (explicit expected files/directories in backticks)
    - `## Implementation Plan` (list independently reversible units in dependency order, such as data, service, and API layers with their tests)
    - `## Acceptance Criteria` (concrete, verifiable checklist items)
-   - `## Builder Checks` (sandbox-safe offline checks executed verbatim inside `workspace-write`)
-   - `## Verification Commands` (authoritative host-level full test, build, lint, typecheck commands)
+   - `## Builder Checks` (minimal sufficient, fast, offline, sandbox-safe dev self-checks executed inside `workspace-write`)
+   - `## Verification Commands` (authoritative host-level acceptance checks: full regression/integration tests, full build/lint/typecheck)
    - `## Out of Scope`
-2. Lock the contract via stdin:
+2. **Testing Responsibility Split (Builder vs. Verifier — do NOT hardcode stack rules in framework)**:
+   - **`## Builder Checks` (Builder development self-check)**:
+     - Include the **minimal sufficient** fast, offline, sandbox-safe checks needed to catch routine compile, type, lint, and unit-test errors on the modified modules before handoff (e.g., local package compile/typecheck + focused unit tests for changed files).
+     - Must strictly obey the immutable `workspace-write` offline sandbox boundary — never put commands requiring network access, external databases/services, or writes outside allowed dirs here.
+     - Builder should detect and fix routine compile/type/unit failures locally before returning `ready_for_verify` or `completed`.
+   - **`## Verification Commands` (Verifier independent acceptance)**:
+     - Include authoritative host-level acceptance checks: full regression suites, integration tests (with `--verify-env` / host services as needed), full build/lint/typecheck.
+     - Independent host verification is **always** retained; Verifier never trusts Builder's self-reported `commands_run`.
+     - **Necessary overlap is fine**: do not strip essential commands from `Verification Commands` just because Builder already ran a subset locally.
+3. Lock the contract via stdin:
    ```bash
    codex-dev plan --task-id <task_id> --plan-file - <<'EOF'
    <PLAN.md contents>
    EOF
    ```
-3. Run `codex-dev prepare --task-id <task_id> --prepare-cmd "<cmd>"` when host dependency staging is required before Builder starts. Any generated baseline artifacts are automatically committed as a `post_prepare` checkpoint.
+4. Run `codex-dev prepare --task-id <task_id> --prepare-cmd "<cmd>"` when host dependency staging is required before Builder starts. Any generated baseline artifacts are automatically committed as a `post_prepare` checkpoint.
 
 ### Step 3 — Execute Builder, Create Checkpoint & Run Independent Verification
 Run one deterministic Pre-Prepare → Execute → Checkpoint → Post-Tidy → Verify cycle:
