@@ -34,6 +34,7 @@ from .feedback import (
 )
 from .result_schema import SCHEMA_PATH, load_and_validate_builder_result
 from .state import TaskStore, atomic_write_json, atomic_write_text, utc_now
+from .token_usage import AttemptUsage, empty_token_usage, extract_usage
 
 VALID_BUILDER_ISOLATION = {"strict", "inherit"}
 STRICT_DISABLED_FEATURES = (
@@ -193,6 +194,7 @@ class CodexRunOutcome:
     resume_fallback_reason: str | None = None
     has_model_progress: bool = False
     result_validation: dict[str, Any] | None = None
+    usage_complete: bool = False
 
 
 ENV_ERROR_TYPES = frozenset({"permission_denied", "missing_dependency", "environment_error"})
@@ -380,91 +382,6 @@ def resolve_builder_writable_dirs(
     return default_env, add_dirs, writable_dirs
 
 
-def _extract_usage(obj: dict[str, Any]) -> dict[str, Any] | None:
-    """Extract normalized token usage from Codex JSONL event payloads when available."""
-    usage = obj.get("usage")
-    cumulative = False
-    if not isinstance(usage, dict):
-        # Some events nest usage under turn/response/result/metrics/info
-        for key in ("turn", "response", "result", "metrics", "info", "payload"):
-            nested = obj.get(key)
-            if not isinstance(nested, dict):
-                continue
-            if isinstance(nested.get("usage"), dict):
-                usage = nested["usage"]
-                break
-            if isinstance(nested.get("last_token_usage"), dict):
-                usage = nested["last_token_usage"]
-                break
-            if isinstance(nested.get("total_token_usage"), dict):
-                usage = nested["total_token_usage"]
-                cumulative = True
-                break
-    if not isinstance(usage, dict):
-        return None
-
-    inp = usage.get("input_tokens")
-    cached = usage.get("cached_input_tokens", usage.get("cache_read_input_tokens", 0))
-    out = usage.get("output_tokens")
-    total = usage.get("total_tokens")
-    if inp is None and out is None and total is None:
-        return None
-    inp_i = int(inp or 0)
-    cached_i = int(cached or 0)
-    out_i = int(out or 0)
-    total_i = int(total) if total is not None else (inp_i + out_i)
-    return {
-        "input_tokens": inp_i,
-        "cached_input_tokens": cached_i,
-        "output_tokens": out_i,
-        "total_tokens": total_i,
-        "source": "codex_jsonl",
-        "cumulative": cumulative,
-    }
-
-
-def _accumulate_attempt_usage(
-    current: dict[str, Any] | None,
-    event_usage: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Update per-attempt usage totals and return (new_attempt_total, delta_for_task_total)."""
-    clean_ev = {
-        "input_tokens": int(event_usage.get("input_tokens", 0)),
-        "cached_input_tokens": int(event_usage.get("cached_input_tokens", 0)),
-        "output_tokens": int(event_usage.get("output_tokens", 0)),
-        "total_tokens": int(event_usage.get("total_tokens", 0)),
-        "source": event_usage.get("source") or "codex_jsonl",
-    }
-    if current is None:
-        return dict(clean_ev), dict(clean_ev)
-
-    if event_usage.get("cumulative"):
-        delta = {
-            "input_tokens": max(0, clean_ev["input_tokens"] - int(current.get("input_tokens", 0))),
-            "cached_input_tokens": max(0, clean_ev["cached_input_tokens"] - int(current.get("cached_input_tokens", 0))),
-            "output_tokens": max(0, clean_ev["output_tokens"] - int(current.get("output_tokens", 0))),
-            "total_tokens": max(0, clean_ev["total_tokens"] - int(current.get("total_tokens", 0))),
-            "source": clean_ev["source"],
-        }
-        updated = {
-            "input_tokens": max(int(current.get("input_tokens", 0)), clean_ev["input_tokens"]),
-            "cached_input_tokens": max(int(current.get("cached_input_tokens", 0)), clean_ev["cached_input_tokens"]),
-            "output_tokens": max(int(current.get("output_tokens", 0)), clean_ev["output_tokens"]),
-            "total_tokens": max(int(current.get("total_tokens", 0)), clean_ev["total_tokens"]),
-            "source": clean_ev["source"],
-        }
-        return updated, delta
-
-    updated = {
-        "input_tokens": int(current.get("input_tokens", 0)) + clean_ev["input_tokens"],
-        "cached_input_tokens": int(current.get("cached_input_tokens", 0)) + clean_ev["cached_input_tokens"],
-        "output_tokens": int(current.get("output_tokens", 0)) + clean_ev["output_tokens"],
-        "total_tokens": int(current.get("total_tokens", 0)) + clean_ev["total_tokens"],
-        "source": clean_ev["source"],
-    }
-    return updated, clean_ev
-
-
 def _summarize_jsonl_event(ev: dict[str, Any]) -> tuple[str, str] | None:
     """Map raw Codex CLI `--json` event into concise (event_type, message)."""
     etype = str(ev.get("type") or "")
@@ -474,11 +391,13 @@ def _summarize_jsonl_event(ev: dict[str, Any]) -> tuple[str, str] | None:
     if etype == "turn.started":
         return ("codex_turn", "Codex turn started")
     if etype == "turn.completed":
-        usage = _extract_usage(ev)
+        usage = extract_usage(ev)
         if usage:
+            label = "Session usage" if usage["cumulative"] else "usage"
             return (
                 "codex_turn_completed",
-                f"Codex turn completed (in={usage['input_tokens']}, cached={usage['cached_input_tokens']}, out={usage['output_tokens']})",
+                f"Codex turn completed ({label}: in={usage['input_tokens']}, "
+                f"cached={usage['cached_input_tokens']}, out={usage['output_tokens']})",
             )
         return ("codex_turn_completed", "Codex turn completed")
     if etype in ("turn.failed", "error"):
@@ -950,6 +869,7 @@ def run_codex_exec(
     execution_mode: str = "build",
     resume_session_id: str | None = None,
     fallback_prompt: str | None = None,
+    usage_totals: dict[str, Any] | None = None,
     on_token_usage: Callable[[dict[str, Any]], None] | None = None,
 ) -> CodexRunOutcome:
     """Execute `codex exec` (or explicit `SESSION_ID` resume) non-interactively with JSONL streaming."""
@@ -1123,7 +1043,7 @@ def run_codex_exec(
     turn_completed_seen = False
     events_seen = 0
     streamed_chars = 0
-    latest_usage: dict[str, Any] | None = None
+    accounting = AttemptUsage(usage_totals if usage_totals is not None else empty_token_usage(), eff_resume_id)
     last_error_msg: str | None = None
     has_model_progress = False
     observed_thread_id: str | None = eff_resume_id
@@ -1235,15 +1155,13 @@ def run_codex_exec(
                     if ev.get("type") == "thread.started" and ev.get("thread_id"):
                         observed_thread_id = str(ev["thread_id"]).strip() or observed_thread_id
 
-                    usage = _extract_usage(ev)
+                    usage = extract_usage(ev)
                     if usage:
                         has_model_progress = True
                         consecutive_transport_errors = 0
-                        latest_usage, delta_usage = _accumulate_attempt_usage(latest_usage, usage)
-                        if on_token_usage and any(
-                            delta_usage.get(k, 0) > 0 for k in ("input_tokens", "output_tokens", "total_tokens")
-                        ):
-                            on_token_usage(delta_usage)
+                    delta_usage = accounting.observe(ev, usage)
+                    if delta_usage is not None and on_token_usage:
+                        on_token_usage(delta_usage)
 
                     if ev.get("type") == "turn.completed":
                         has_model_progress = True
@@ -1384,6 +1302,7 @@ def run_codex_exec(
             execution_mode=execution_mode,
             resume_session_id=None,
             fallback_prompt=None,
+            usage_totals=usage_totals,
             on_token_usage=on_token_usage,
         )
         fb_outcome.session_strategy = "resume_fallback_new"
@@ -1411,6 +1330,7 @@ def run_codex_exec(
                 "post_turn_grace_sec": post_turn_grace_sec,
             },
         )
+    latest_usage = accounting.exact
     estimated_usage: dict[str, Any] | None = None
     if latest_usage is None and (events_seen > 0 or streamed_chars > 0):
         est_in = max(1, len(prompt) // 4)
@@ -1445,6 +1365,7 @@ def run_codex_exec(
         "duration_sec": duration,
         "token_usage": latest_usage,
         "estimated_token_usage": estimated_usage,
+        "usage_complete": accounting.complete,
         "raw_jsonl_path": str(raw_jsonl_path),
         "result_file_path": str(result_file_path),
         "codex_result": structured_result,
@@ -1460,6 +1381,7 @@ def run_codex_exec(
         "active_extensions_used": active_extensions_used,
         "effective_timeout_sec": effective_timeout_sec,
         "estimated_token_usage": estimated_usage,
+        "usage_complete": accounting.complete,
         "thread_id": observed_thread_id,
         "execution_mode": execution_mode,
         "session_strategy": session_strategy,

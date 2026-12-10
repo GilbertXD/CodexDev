@@ -1258,6 +1258,19 @@ class TestCodexDevOrchestrator(unittest.TestCase):
         self.assertGreater(tok2["estimated_missing_tokens"], 0)
         self.assertIsNotNone(res2["state"]["model_history"][0].get("estimated_token_usage"))
 
+        # A new Orchestrator resumes the timed-out Session and reconciles its gap.
+        os.environ["MOCK_CODEX_SCENARIO"] = "success"
+        restarted = Orchestrator(home_dir=self.home_dir)
+        recovered = restarted.execute_round(tid2, timeout_sec=5, idle_timeout_sec=5)
+        self.assertTrue(recovered["ok"])
+        self.assertEqual(recovered["state"]["session_strategy"], "resume")
+        covered = recovered["state"]["token_usage"]
+        self.assertEqual(covered["total_tokens"], 1550)
+        self.assertEqual(covered["rounds_with_usage"], 2)
+        self.assertEqual(covered["rounds_missing_usage"], 0)
+        self.assertEqual(covered["estimated_missing_tokens"], 0)
+        self.assertFalse(covered["partial"])
+
         # 3) Cumulative token_count events do not double-count exact totals
         os.environ["MOCK_CODEX_SCENARIO"] = "multi_turn_usage"
         tid3 = self.orch.init_task(name="Cumulative token count", repo_path=repo)["task"]["task_id"]
@@ -2271,7 +2284,14 @@ Add standalone documents with migration, API, and integration tests.
         result = self.orch.run_round(tid)
         self.assertEqual(result["next_action"], "review_required")
         self.assertEqual(result["state"]["repair_round"], 0)
-        self.assertEqual(result["state"]["token_usage"]["total_tokens"], 3 * 1550)
+        usage = result["state"]["token_usage"]
+        self.assertEqual(usage["total_tokens"], 3166)
+        self.assertEqual(usage["cached_input_tokens"], 900)
+        self.assertEqual(usage["session_high_water"]["mock-thread-001"]["total_tokens"], 3166)
+        self.assertEqual(
+            [entry["token_usage"]["total_tokens"] for entry in result["state"]["model_history"]],
+            [1550, 200, 1416],
+        )
         calls = json.loads(record.read_text(encoding="utf-8"))
         self.assertIn("build_checkpoint", calls[0]["prompt"])
         self.assertEqual([c["subcommand"] for c in calls], ["exec", "resume", "resume"])

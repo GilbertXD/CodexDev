@@ -94,6 +94,7 @@ from .state import (
     read_json,
     utc_now,
 )
+from .token_usage import empty_token_usage, recover_interrupted_usage
 from .verifier import parse_env_assignments, run_dependency_prepare, run_independent_verification
 from .worktree import (
     commit_worktree_changes,
@@ -367,18 +368,7 @@ class Orchestrator:
             "replan_reason": None,
             "rebuttal_note": None,
             "checkpoints_summary": summarize_checkpoints([]),
-            "token_usage": {
-                "input_tokens": 0,
-                "cached_input_tokens": 0,
-                "output_tokens": 0,
-                "total_tokens": 0,
-                "available": False,
-                "source": None,
-                "rounds_with_usage": 0,
-                "rounds_missing_usage": 0,
-                "partial": False,
-                "estimated_missing_tokens": 0,
-            },
+            "token_usage": empty_token_usage(),
             "verification_summary": None,
             "diff_stats": {
                 "files_changed_count": 0,
@@ -1910,6 +1900,7 @@ class Orchestrator:
                 alive = bool(run_pid_info and _pid_alive(int(run_pid_info.get("pid") or 0)))
                 if not alive:
                     self.store.clear_run_pid(tid)
+                    recover_interrupted_usage(self.store.task_dir(tid), state)
                     has_sess = bool(isinstance(state.get("active_session"), dict) and state["active_session"].get("thread_id"))
                     if has_sess:
                         state["next_execution_mode"] = EXECUTION_MODE_RETRY

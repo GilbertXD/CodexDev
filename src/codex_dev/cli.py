@@ -12,6 +12,7 @@ from .config import get_codex_dev_home
 from .models import InvalidModelError
 from .orchestrator import Orchestrator
 from .state import StateTransitionError, TaskLockError
+from .token_usage import replay_task_usage
 
 
 def _print_json(data: Any) -> None:
@@ -169,6 +170,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("status", help="Inspect read-only status snapshot of a task.")
     sp.add_argument("--task-id", default=None, help="Task ID (defaults to active task).")
     sp.add_argument("--events-limit", type=int, default=50, help="Max events to return.")
+
+    up = sub.add_parser("recalculate-usage", help="Recalculate task Token Usage from raw Builder logs (read-only).")
+    up.add_argument("--task-id", required=True, help="Task whose usage to recalculate.")
 
     # list
     lp = sub.add_parser("list", help="List recent tasks.")
@@ -366,6 +370,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "status":
             _print_json(orch.get_status(args.task_id, events_limit=args.events_limit))
+            return 0
+
+        if args.command == "recalculate-usage":
+            tid = orch.resolve_task_id(args.task_id)
+            state = orch.store.load_state(tid)
+            _print_json({"task_id": tid, "token_usage": replay_task_usage(orch.store.task_dir(tid), state)})
             return 0
 
         if args.command == "list":

@@ -857,14 +857,19 @@ def main() -> int:
         summary = f"Unknown scenario {scenario}"
 
     if scenario != "multi_turn_usage":
+        inp, cached, out = 1240, 420, 310
+        if scenario == "layered_build" and args.subcommand == "resume":
+            # The resumed CLI reports the Session total. Give the two
+            # continuations different incremental sizes.
+            inp, cached, out = (1400, 560, 350) if call_index == 2 else (2500, 900, 666)
         emit(
             {
                 "type": "turn.completed",
                 "usage": {
-                    "input_tokens": 1240,
-                    "cached_input_tokens": 420,
-                    "output_tokens": 310,
-                    "total_tokens": 1550,
+                    "input_tokens": inp,
+                    "cached_input_tokens": cached,
+                    "output_tokens": out,
+                    "total_tokens": inp + out,
                 },
             }
         )

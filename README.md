@@ -131,6 +131,16 @@ In **any** Git repository open in Antigravity:
 - Roll back a build unit:
   Run `codex-dev checkpoints --task-id <id>` and find the last unit to keep by its summary. For example, if `cp-002` contains the service layer, `codex-dev rollback --task-id <id> --to cp-002` keeps the data and service commits and discards later work on the task branch. Run `codex-dev run-round --task-id <id>` to rebuild the remaining unit and verify the new tip.
 
+### Recalculate Token Usage
+
+```bash
+codex-dev recalculate-usage --task-id <task-id>
+```
+
+The command reads that task's `codex_round_*.jsonl` logs and prints recalculated statistics as JSON. It leaves the logs and `state.json` untouched. Older tasks are recalculated in their own state when they next run a Builder attempt.
+
+Codex reports `turn.completed.usage` as a Session total. Codex Dev counts only the increase per `thread_id` for input, cached input, output, and total tokens. Cached input is already part of input. When a later snapshot from the same Session accounts for a timed-out attempt, the reported increase can include its usage. `partial` and `estimated_missing_tokens` describe only gaps that remain after replay.
+
 ## Model Policy Configuration
 
 Edit `~/.codex-dev/config.json` (global) or `<repo>/.codex-dev.json` (repository override):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from .models import (
     make_model_history_entry,
 )
 from .state import TaskStore, utc_now
+from .token_usage import finish_attempt, recover_interrupted_usage, replay_task_usage
 from .worktree import create_checkpoint_commit, inspect_worktree_changes
 
 
@@ -180,70 +182,6 @@ def create_checkpoint_locked(
     )
     return entry
 
-def _merge_token_totals(current: dict[str, Any] | None, delta: dict[str, Any] | None) -> dict[str, Any] | None:
-    if delta is None:
-        return current
-    base = dict(
-        current
-        or {
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "available": True,
-            "source": delta.get("source") or "codex_jsonl",
-            "rounds_with_usage": 0,
-            "rounds_missing_usage": 0,
-            "partial": False,
-            "estimated_missing_tokens": 0,
-        }
-    )
-    base.update(
-        {
-            "input_tokens": int(base.get("input_tokens", 0)) + int(delta.get("input_tokens", 0)),
-            "cached_input_tokens": int(base.get("cached_input_tokens", 0)) + int(delta.get("cached_input_tokens", 0)),
-            "output_tokens": int(base.get("output_tokens", 0)) + int(delta.get("output_tokens", 0)),
-            "total_tokens": int(base.get("total_tokens", 0)) + int(delta.get("total_tokens", 0)),
-            "available": True,
-            "source": delta.get("source") or base.get("source") or "codex_jsonl",
-        }
-    )
-    return base
-
-
-def _record_attempt_token_accounting(
-    current: dict[str, Any] | None,
-    *,
-    exact_usage: dict[str, Any] | None,
-    estimated_usage: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Finalize per-attempt token completeness metadata without polluting exact totals."""
-    tok = dict(
-        current
-        or {
-            "input_tokens": 0,
-            "cached_input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "available": False,
-            "source": None,
-        }
-    )
-    tok.setdefault("rounds_with_usage", 0)
-    tok.setdefault("rounds_missing_usage", 0)
-    tok.setdefault("partial", False)
-    tok.setdefault("estimated_missing_tokens", 0)
-    if exact_usage is not None:
-        tok["rounds_with_usage"] = int(tok["rounds_with_usage"]) + 1
-    else:
-        tok["rounds_missing_usage"] = int(tok["rounds_missing_usage"]) + 1
-        tok["partial"] = True
-        if isinstance(estimated_usage, dict):
-            tok["estimated_missing_tokens"] = int(tok["estimated_missing_tokens"]) + int(
-                estimated_usage.get("total_tokens", 0)
-            )
-    return tok
-
 
 class BuilderSessionRunner:
     """Run Builder attempts under the caller's existing task write lock."""
@@ -321,11 +259,6 @@ class BuilderSessionRunner:
                 prompt, fallback = continuation, full_prompt + "\n" + continuation
             else:
                 prompt, fallback = full_prompt + "\n" + continuation, None
-
-    def _record_live_usage(self, usage: dict[str, Any]) -> None:
-        state = self.context.state
-        state["token_usage"] = _merge_token_totals(state.get("token_usage"), usage)
-        self.context.store.save_state(self.context.task_id, state)
 
     def _compose_prompts(
         self,
@@ -506,7 +439,17 @@ class BuilderSessionRunner:
         repair_round = context.repair_round
         selection = context.exec_plan.selection
         attempt_num = int(state.get("execution_attempts", 0)) + 1
+        recover_interrupted_usage(context.task_dir, state)
+        usage = state.get("token_usage") or {}
+        if "session_high_water" not in usage:
+            usage = state["token_usage"] = replay_task_usage(context.task_dir, state)
         state["execution_attempts"] = attempt_num
+        state["usage_in_flight"] = {
+            "attempt": attempt_num,
+            "round": repair_round,
+            "thread_id": attempt_resume_id,
+            "before": deepcopy(usage),
+        }
         store.save_state(tid, state)
 
         att_outcome = run_codex_exec(
@@ -534,7 +477,8 @@ class BuilderSessionRunner:
             execution_mode=attempt_mode,
             resume_session_id=attempt_resume_id,
             fallback_prompt=fb_prompt,
-            on_token_usage=self._record_live_usage,
+            usage_totals=usage,
+            on_token_usage=lambda _delta: store.save_state(tid, state),
         )
 
         state["session_strategy"] = att_outcome.session_strategy
@@ -551,11 +495,10 @@ class BuilderSessionRunner:
                 "updated_at": utc_now(),
             }
 
-        state["token_usage"] = _record_attempt_token_accounting(
-            state.get("token_usage"),
-            exact_usage=att_outcome.token_usage,
-            estimated_usage=att_outcome.estimated_token_usage,
+        finish_attempt(
+            usage, attempt_num, att_outcome.thread_id, att_outcome.usage_complete, att_outcome.estimated_token_usage,
         )
+        state.pop("usage_in_flight")
 
         if is_env_retry:
             history_entry = make_model_history_entry(
@@ -635,4 +578,5 @@ class BuilderSessionRunner:
             f"- Token usage: `{att_outcome.token_usage or 'unavailable'}`\n"
             f"- Summary: {(att_outcome.structured_result or {}).get('summary') or att_outcome.error_message or 'N/A'}\n",
         )
+        store.save_state(tid, state)
         return att_outcome
